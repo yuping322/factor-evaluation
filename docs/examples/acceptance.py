@@ -78,16 +78,16 @@ def check_package():
     x, y, pool, r, bench = panels()
     original = [v.copy(deep=True) for v in (x, y, pool, r, bench)]
     ic, high, low = reference()
-    opts = dict(
-        eligible=pool,
-        entry_shift=0,
-        horizon=1,
-        method="rank",
-        min_observations=4,
-        min_dates=3,
-        groups=2,
-        nw_lags=0,
-    )
+    opts = {
+        "eligible": pool,
+        "entry_shift": 0,
+        "horizon": 1,
+        "method": "rank",
+        "min_observations": 4,
+        "min_dates": 3,
+        "groups": 2,
+        "nw_lags": 0,
+    }
     s = evaluate(x, forward_returns=y, **opts)
     close(s.daily.ic, [*ic, np.nan])
     close(s.daily.spread, [*(high - low), np.nan])
@@ -119,18 +119,18 @@ def check_package():
     else:
         raise AssertionError("misaligned input accepted")
 
-    popts = dict(
-        asset_returns=r,
-        eligible=pool,
-        decision_dates=x.index[:3],
-        entry_shift=0,
-        groups=2,
-        min_members=2,
-        direction="high",
-        benchmark_returns=bench,
-        buy_cost_bps=0.0,
-        sell_cost_bps=0.0,
-    )
+    popts = {
+        "asset_returns": r,
+        "eligible": pool,
+        "decision_dates": x.index[:3],
+        "entry_shift": 0,
+        "groups": 2,
+        "min_members": 2,
+        "direction": "high",
+        "benchmark_returns": bench,
+        "buy_cost_bps": 0.0,
+        "sell_cost_bps": 0.0,
+    }
 
     def path(factor=x, **kwargs):
         return factor_portfolios(factor, **(popts | kwargs))
@@ -185,7 +185,7 @@ def check_package():
     p = path(decision_dates=x.index[-2:], entry_shift=1)
     assert p.groups.empty and summary(p).path_reason.eq("NO_EXECUTION").all()
     assert list(p.schedule.reason) == ["NO_HOLDING_PERIOD", "OUT_OF_RANGE"]
-    for v, frozen in zip((x, y, pool, r, bench), original):
+    for v, frozen in zip((x, y, pool, r, bench), original, strict=True):
         if isinstance(v, pd.Series):
             pd.testing.assert_series_equal(v, frozen)
         else:
