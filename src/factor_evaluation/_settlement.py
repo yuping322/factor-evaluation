@@ -8,6 +8,8 @@ from dataclasses import dataclass
 import numpy as np
 
 CONSERVATION_RTOL: float = 1e-12
+BISECTION_RTOL: float = 1e-15
+_BISECTION_BRACKET_EPS: float = 2.0 * float(np.finfo(np.float64).eps)
 MAX_BISECTION_STEPS: int = 80
 
 
@@ -74,7 +76,7 @@ def solve_rebalance(
             lo = 0.0
             hi = 1.0
             z_val = v_total
-            tol = CONSERVATION_RTOL * v_total
+            bisect_tol = BISECTION_RTOL * v_total
             for _ in range(MAX_BISECTION_STEPS):
                 mid = 0.5 * (lo + hi)
                 z_mid = mid * v_total
@@ -83,7 +85,7 @@ def solve_rebalance(
                 s_mid = float(np.maximum(-diff, 0.0).sum())
                 residual = z_mid + buy_rate * b_mid + sell_rate * s_mid - v_total
                 z_val = z_mid
-                if abs(residual) <= tol:
+                if abs(residual) <= bisect_tol or (hi - lo) <= _BISECTION_BRACKET_EPS:
                     break
                 if residual < 0.0:
                     lo = mid

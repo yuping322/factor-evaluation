@@ -175,3 +175,20 @@ def test_ablation_compare_adjust_pvalues_and_capacity_stress():
 
     with pytest.raises(ValueError, match="method"):
         adjust_pvalues({"h1": 0.05}, method="BONF")  # type: ignore[arg-type]
+
+
+def test_discrete_half_life_allow_interpolation():
+    """Sparse lags starting at 1 can interpolate crossing when allow_interpolation=True."""
+    sparse = {1: 0.04, 5: 0.02, 10: 0.01}
+    assert discrete_half_life(sparse, direction=1).reason == "SEQUENCE_GAP"
+    hl_exact = discrete_half_life(sparse, direction=1, allow_interpolation=True)
+    assert hl_exact.reason == "INTERPOLATED"
+    assert hl_exact.half_life == 5.0
+
+    sparse_mid = {1: 0.04, 5: 0.00}
+    hl_mid = discrete_half_life(sparse_mid, direction=1, allow_interpolation=True)
+    assert hl_mid.reason == "INTERPOLATED"
+    assert abs(hl_mid.half_life - 3.0) < 1e-12
+
+    # Still rejects if lag 1 is missing even with allow_interpolation=True
+    assert discrete_half_life({2: 0.04, 5: 0.01}, allow_interpolation=True).reason == "SEQUENCE_GAP"

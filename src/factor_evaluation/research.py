@@ -29,7 +29,7 @@ from factor_evaluation.statistics import evaluate
 class HalfLifeResult:
     """Discrete half-life on a delayed single-period IC curve."""
 
-    half_life: int | None
+    half_life: int | float | None
     direction: int
     initial_ic: float
     threshold: float
@@ -130,15 +130,24 @@ def discrete_half_life(
     delayed_ic_by_lag: dict[int, float],
     *,
     direction: Literal[1, -1] = 1,
+    allow_interpolation: bool = False,
 ) -> HalfLifeResult:
-    """Compute discrete half-life from a delayed single-period IC curve (Section 3.2)."""
+    """Compute discrete half-life from a delayed single-period IC curve (Section 3.2).
+
+    When ``allow_interpolation=False`` (default), lags must be consecutive integers
+    starting at 1 (otherwise ``reason="SEQUENCE_GAP"``). When ``allow_interpolation=True``,
+    sparse positive integer lags starting at 1 are permitted and the crossing lag is
+    linearly interpolated between the bracketing lags with ``reason="INTERPOLATED"``
+    whenever a gap spans the crossing.
+    """
     if direction not in (1, -1):
         raise ValueError(f"Parameter 'direction' must be 1 or -1, got {direction!r}.")
     if not delayed_ic_by_lag:
         return HalfLifeResult(None, direction, math.nan, math.nan, "SEQUENCE_GAP")
 
     lags = sorted(delayed_ic_by_lag.keys())
-    if lags[0] != 1 or lags != list(range(1, lags[-1] + 1)):
+    has_gap = lags != list(range(1, lags[-1] + 1))
+    if lags[0] != 1 or (has_gap and not allow_interpolation):
         return HalfLifeResult(None, direction, math.nan, math.nan, "SEQUENCE_GAP")
 
     adj_vals: list[float] = []
@@ -153,9 +162,17 @@ def discrete_half_life(
         return HalfLifeResult(None, direction, init_ic, math.nan, "NO_POSITIVE_START")
 
     threshold = 0.5 * init_ic
+    prev_lag = lags[0]
+    prev_adj = adj_vals[0]
     for lag, adj in zip(lags, adj_vals, strict=True):
         if adj <= threshold:
+            if allow_interpolation and lag - prev_lag > 1 and prev_adj > adj:
+                frac = (prev_adj - threshold) / (prev_adj - adj)
+                interp_lag = float(prev_lag + frac * (lag - prev_lag))
+                return HalfLifeResult(interp_lag, direction, init_ic, threshold, "INTERPOLATED")
             return HalfLifeResult(lag, direction, init_ic, threshold, None)
+        prev_lag = lag
+        prev_adj = adj
 
     return HalfLifeResult(None, direction, init_ic, threshold, "NOT_REACHED")
 
