@@ -11,10 +11,20 @@ from factor_evaluation.results import (
     PortfolioParameters,
     PortfolioResult,
 )
+from factor_evaluation.slices import (
+    SliceComparisonResult,
+    SliceEvaluationResult,
+    compare_slices,
+    dynamic_effectiveness_gate,
+    evaluate_slices,
+)
 from factor_evaluation.statistics import evaluate
 
 __all__ = [
     "evaluate",
+    "evaluate_slices",
+    "compare_slices",
+    "dynamic_effectiveness_gate",
     "factor_portfolios",
     "summarize_portfolios",
     "EvaluationResult",
@@ -22,4 +32,6 @@ __all__ = [
     "EvaluationSummary",
     "PortfolioResult",
     "PortfolioParameters",
+    "SliceEvaluationResult",
+    "SliceComparisonResult",
 ]
