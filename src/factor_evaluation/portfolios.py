@@ -144,11 +144,17 @@ def factor_portfolios(
     buy_rate = v_buy_bps / 10000.0
     sell_rate = v_sell_bps / 10000.0
 
-    # Per-group state (local to this call only)
-    holdings = [np.zeros(n_cols, dtype=np.float64) for _ in range(v_groups)]
-    cashes = [1.0] * v_groups
-    gross_navs = [1.0] * v_groups
-    terminated = [False] * v_groups
+    # Precompute NaN mask and 1 + r once for the path slice
+    ret_nan_arr = np.isnan(ret_arr)
+    ret_gross_mult = 1.0 + np.where(ret_nan_arr, 0.0, ret_arr)
+
+    # Per-group state (2D array for fast vectorized non-rebalance drift)
+    holdings = np.zeros((v_groups, n_cols), dtype=np.float64)
+    held_counts = np.zeros(v_groups, dtype=np.int64)
+    cashes = np.ones(v_groups, dtype=np.float64)
+    gross_navs = np.ones(v_groups, dtype=np.float64)
+    terminated = np.zeros(v_groups, dtype=bool)
+    zero_row = np.zeros(n_cols, dtype=np.float64)
 
     # Pre-allocate groups table columns (n_path_days * v_groups rows)
     total_rows = n_path_days * v_groups
@@ -200,28 +206,30 @@ def factor_portfolios(
     # Daily simulation loop from first_exec_pos to n_dates - 1
     for step in range(n_path_days):
         idx = first_exec_pos + step
-        cur_date = dates[idx]
-        cur_date_ns = dates_ns[idx]
-        cur_date_str = cur_date.date().isoformat()
-        r_row = ret_arr[idx]
+        r_nan_row = ret_nan_arr[idx]
+        r_mult_row = ret_gross_mult[idx]
         is_rebalance_day = idx in exec_to_dec
 
-        dec_pos = exec_to_dec[idx] if is_rebalance_day else -1
-        dec_date_ns = dates_ns[dec_pos] if is_rebalance_day else np.datetime64("NaT", "ns")
-
-        # Compute cross-sectional labels once per rebalance date (shared across groups)
         if is_rebalance_day:
-            dec_date_str = dates[dec_pos].date().isoformat()
+            dec_pos = exec_to_dec[idx]
+            cur_date_ns = dates_ns[idx]
+            dec_date_ns = dates_ns[dec_pos]
             rebal_labels, _ = assign_cross_section_groups(
                 factor_arr[dec_pos],
                 elig_arr[dec_pos],
                 v_groups,
-                date_label=dec_date_str,
+                date_label=dates[dec_pos].date().isoformat(),
             )
         else:
             rebal_labels = None
+            cur_date_ns = np.datetime64("NaT", "ns")
+            dec_date_ns = np.datetime64("NaT", "ns")
 
         row_base = step * v_groups
+        # Precompute drifted holdings & start values across all groups in 2D
+        start_vals = cashes + holdings.sum(axis=1)
+        has_any_nan = bool(r_nan_row.any())
+
         for g_idx in range(v_groups):
             g_num = g_idx + 1
             pos_row = row_base + g_idx
@@ -231,29 +239,31 @@ def factor_portfolios(
                 continue
 
             a_prev = holdings[g_idx]
-            cash_prev = cashes[g_idx]
-            start_val = cash_prev + float(a_prev.sum())
+            cash_prev = float(cashes[g_idx])
+            start_val = float(start_vals[g_idx])
             g_start_val[pos_row] = start_val
 
-            held_mask = a_prev > 0.0
-            if np.any(held_mask):
-                missing_held = held_mask & np.isnan(r_row)
-                if np.any(missing_held):
-                    miss_sorted = np.flatnonzero(missing_held[sorted_sym_order])
-                    for s_pos in miss_sorted:
-                        issue_keys.append((cur_date, g_num, str(sorted_sym_names[s_pos])))
-                        issue_reasons.append("MISSING_HELD_RETURN")
-                    g_reason[pos_row] = "MISSING_HELD_RETURN"
-                    terminated[g_idx] = True
-                    continue
-                a_pre = np.zeros(n_cols, dtype=np.float64)
-                a_pre[held_mask] = a_prev[held_mask] * (1.0 + r_row[held_mask])
+            n_held_prev = int(held_counts[g_idx])
+            if n_held_prev > 0:
+                if has_any_nan:
+                    missing_held = (a_prev > 0.0) & r_nan_row
+                    if missing_held.any():
+                        cur_date = dates[idx]
+                        miss_sorted = np.flatnonzero(missing_held[sorted_sym_order])
+                        for s_pos in miss_sorted:
+                            issue_keys.append((cur_date, g_num, str(sorted_sym_names[s_pos])))
+                            issue_reasons.append("MISSING_HELD_RETURN")
+                        g_reason[pos_row] = "MISSING_HELD_RETURN"
+                        terminated[g_idx] = True
+                        continue
+                a_pre = a_prev * r_mult_row
             else:
-                a_pre = np.zeros(n_cols, dtype=np.float64)
+                a_pre = zero_row
 
             v_pre = cash_prev + float(a_pre.sum())
             gross_ret = v_pre / start_val - 1.0
             if not (math.isfinite(v_pre) and math.isfinite(gross_ret)):
+                cur_date_str = dates[idx].date().isoformat()
                 raise FloatingPointError(
                     f"Non-finite pre-trade value or gross return for group {g_num} on {cur_date_str}."
                 )
@@ -264,7 +274,8 @@ def factor_portfolios(
             # Insolvency check (V == 0)
             if v_pre <= 0.0:
                 gross_navs[g_idx] = 0.0
-                holdings[g_idx] = np.zeros(n_cols, dtype=np.float64)
+                holdings[g_idx] = 0.0
+                held_counts[g_idx] = 0
                 cashes[g_idx] = 0.0
                 g_buy_val[pos_row] = 0.0
                 g_sell_val[pos_row] = 0.0
@@ -294,6 +305,7 @@ def factor_portfolios(
                 settled = solve_rebalance(a_pre, cash_prev, target_w, buy_rate, sell_rate)
                 z_val = settled.post_value_total
                 holdings[g_idx] = settled.post_values
+                held_counts[g_idx] = int((settled.post_values > 0.0).sum())
                 cashes[g_idx] = settled.cash_after
                 buy_val = settled.buy_value
                 sell_val = settled.sell_value
@@ -316,20 +328,24 @@ def factor_portfolios(
                     reb_fee_chunks.append(settled.symbol_fees[active_orig])
             else:
                 z_val = v_pre
-                holdings[g_idx] = a_pre
+                if n_held_prev > 0:
+                    holdings[g_idx] = a_pre
+                    held_counts[g_idx] = int((a_pre > 0.0).sum())
                 buy_val = 0.0
                 sell_val = 0.0
                 fee_val = 0.0
 
             net_ret = z_val / start_val - 1.0
-            gross_navs[g_idx] = gross_navs[g_idx] * (1.0 + gross_ret)
-            cash_w = cashes[g_idx] / z_val
+            new_gross_nav = float(gross_navs[g_idx]) * (1.0 + gross_ret)
+            gross_navs[g_idx] = new_gross_nav
+            cash_w = float(cashes[g_idx]) / z_val
 
             if not (
                 math.isfinite(net_ret)
-                and math.isfinite(gross_navs[g_idx])
+                and math.isfinite(new_gross_nav)
                 and math.isfinite(cash_w)
             ):
+                cur_date_str = dates[idx].date().isoformat()
                 raise FloatingPointError(
                     f"Non-finite daily portfolio metric for group {g_num} on {cur_date_str}."
                 )
@@ -342,9 +358,9 @@ def factor_portfolios(
             g_fee[pos_row] = fee_val
             g_fee_rate[pos_row] = fee_val / v_pre
             g_net_ret[pos_row] = net_ret
-            g_gross_nav[pos_row] = gross_navs[g_idx]
+            g_gross_nav[pos_row] = new_gross_nav
             g_net_nav[pos_row] = z_val
-            g_n_held[pos_row] = int(np.sum(holdings[g_idx] > 0.0))
+            g_n_held[pos_row] = int(held_counts[g_idx])
             g_cash_weight[pos_row] = cash_w
 
         # Populate relative table row for this date
@@ -361,6 +377,7 @@ def factor_portfolios(
             else:
                 bench_nav_running *= 1.0 + b_ret
                 if not math.isfinite(bench_nav_running):
+                    cur_date_str = dates[idx].date().isoformat()
                     raise FloatingPointError(f"Non-finite benchmark NAV on {cur_date_str}.")
                 b_nav = bench_nav_running
 

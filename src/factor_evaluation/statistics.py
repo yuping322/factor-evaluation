@@ -2,17 +2,15 @@
 
 from __future__ import annotations
 
-import math
 from typing import Literal
 
 import numpy as np
 import pandas as pd
-from quant_core.evaluation import cross_sectional_ic
 
 from factor_evaluation._groups import (
     STD_TOL,
-    assign_cross_section_groups,
-    average_rank_times_two,
+    assign_cross_section_groups_batch,
+    average_rank_times_two_2d,
 )
 from factor_evaluation._inference import summarize_evaluation
 from factor_evaluation._validate import (
@@ -41,40 +39,44 @@ _GROUP_REASON_ORDER: dict[str, int] = {
     "MISSING_LABEL": 6,
 }
 
+_GROUP_REASON_CODES: tuple[str, ...] = (
+    "NO_ELIGIBLE",
+    "NO_FACTOR",
+    "TOO_FEW_MEMBERS",
+    "CONSTANT_INPUT",
+    "EMPTY_GROUP",
+    "TOO_FEW_PAIRS",
+    "MISSING_LABEL",
+)
+_NO_REASON_CODE: int = 99
 
-def _first_group_reason(reasons: list[str | None]) -> str | None:
-    """Return the highest-priority non-None group reason according to the spec."""
-    present = [r for r in reasons if r is not None]
-    if not present:
-        return None
-    return min(present, key=lambda r: _GROUP_REASON_ORDER[r])
 
+def _vectorized_masked_corr(
+    x: np.ndarray,
+    y: np.ndarray,
+    mask: np.ndarray,
+    method: Literal["rank", "pearson"],
+) -> np.ndarray:
+    """Vectorized cross-sectional Pearson or Spearman correlation on masked 2D panels."""
+    if method == "rank":
+        rx, _, _ = average_rank_times_two_2d(x, mask)
+        ry, _, _ = average_rank_times_two_2d(y, mask)
+        xv = rx.astype(np.float64)
+        yv = ry.astype(np.float64)
+    else:
+        xv = x
+        yv = y
 
-def _group_monotonicity(group_means: np.ndarray, date_label: str) -> tuple[float, str | None]:
-    """Spearman correlation between group index 1..G and group mean returns."""
-    pop_std = float(np.std(group_means, ddof=0))
-    if not math.isfinite(pop_std):
-        raise FloatingPointError(f"Non-finite group return standard deviation on {date_label}.")
-    if pop_std < STD_TOL:
-        return math.nan, "CONSTANT_GROUP_RETURNS"
-
-    g = group_means.size
-    ranks = average_rank_times_two(group_means).astype(np.float64) * 0.5
-    idx = np.arange(1, g + 1, dtype=np.float64)
-    dx = idx - np.mean(idx)
-    dy = ranks - np.mean(ranks)
-    denom = math.sqrt(float(np.dot(dx, dx) * np.dot(dy, dy)))
-    if denom <= 0.0:
-        return math.nan, "CONSTANT_GROUP_RETURNS"
-    corr = float(np.dot(dx, dy) / denom)
-    if not math.isfinite(corr):
-        raise FloatingPointError(f"Non-finite monotonicity on {date_label}.")
-    # Clamp tiny floating overshoot beyond [-1, 1]
-    if corr > 1.0:
-        corr = 1.0
-    elif corr < -1.0:
-        corr = -1.0
-    return corr, None
+    n_p = mask.sum(axis=1, dtype=np.int64).astype(np.float64)
+    with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+        mx = np.where(mask, xv, 0.0).sum(axis=1) / n_p
+        my = np.where(mask, yv, 0.0).sum(axis=1) / n_p
+        dx = np.where(mask, xv - mx[:, None], 0.0)
+        dy = np.where(mask, yv - my[:, None], 0.0)
+        num = (dx * dy).sum(axis=1)
+        denom = np.sqrt((dx * dx).sum(axis=1)) * np.sqrt((dy * dy).sum(axis=1))
+        corr = np.where(denom > 0.0, num / denom, np.nan)
+    return np.clip(corr, -1.0, 1.0)
 
 
 def evaluate(
@@ -105,7 +107,7 @@ def evaluate(
         )
 
     # 2. Validate axes
-    dates, symbols = validate_wide_frame_axes(factor, "factor")
+    dates, _symbols = validate_wide_frame_axes(factor, "factor")
     validate_wide_frame_axes(forward_returns, "forward_returns")
     validate_wide_frame_axes(eligible, "eligible")
     validate_aligned_axes(factor, forward_returns, "factor", "forward_returns")
@@ -118,185 +120,297 @@ def evaluate(
 
     n_dates, n_cols = factor_arr.shape
 
-    # Pre-allocate daily arrays
-    n_eligible_arr = np.empty(n_dates, dtype=np.int64)
-    n_factor_arr = np.empty(n_dates, dtype=np.int64)
-    n_pairs_arr = np.empty(n_dates, dtype=np.int64)
-    n_unique_arr = np.empty(n_dates, dtype=np.int64)
+    # 4. Vectorized masks & counts
+    fwd_valid = ~np.isnan(fwd_arr)
+    x_mask = elig_arr & ~np.isnan(factor_arr)
+    p_mask = x_mask & fwd_valid
+
+    n_eligible_arr = elig_arr.sum(axis=1, dtype=np.int64)
+    n_factor_arr = x_mask.sum(axis=1, dtype=np.int64)
+    n_pairs_arr = p_mask.sum(axis=1, dtype=np.int64)
+
+    has_u = n_eligible_arr > 0
+    has_x = n_factor_arr > 0
+
     factor_cov_arr = np.full(n_dates, np.nan, dtype=np.float64)
     label_cov_arr = np.full(n_dates, np.nan, dtype=np.float64)
+    factor_cov_arr[has_u] = n_factor_arr[has_u] / n_eligible_arr[has_u]
+    label_cov_arr[has_x] = n_pairs_arr[has_x] / n_factor_arr[has_x]
+
+    # 5. Single 2D sort + rank over x_mask for n_unique, quantiles, mean/std, and grouping
+    r2_all, sorted_x, _ = average_rank_times_two_2d(factor_arr, x_mask)
+
+    n_unique_arr = np.zeros(n_dates, dtype=np.int64)
     factor_mean_arr = np.full(n_dates, np.nan, dtype=np.float64)
     factor_std_arr = np.full(n_dates, np.nan, dtype=np.float64)
     p01_arr = np.full(n_dates, np.nan, dtype=np.float64)
     p50_arr = np.full(n_dates, np.nan, dtype=np.float64)
     p99_arr = np.full(n_dates, np.nan, dtype=np.float64)
+
+    if np.any(has_x) and n_cols > 0:
+        x_rows = np.flatnonzero(has_x)
+        nx_valid = n_factor_arr[x_rows]
+        sx_valid = sorted_x[x_rows]
+
+        # n_unique from sorted values
+        if n_cols == 1:
+            n_unique_arr[x_rows] = 1
+        else:
+            col_idx = np.arange(1, n_cols, dtype=np.int64)[None, :]
+            diffs = (sx_valid[:, 1:] != sx_valid[:, :-1]) & (col_idx < nx_valid[:, None])
+            n_unique_arr[x_rows] = 1 + diffs.sum(axis=1, dtype=np.int64)
+
+        # Exact method="linear" quantiles from sorted values
+        row_arange = np.arange(x_rows.size, dtype=np.int64)
+        nm1 = (nx_valid - 1).astype(np.float64)
+        q_out = []
+        for q in (0.01, 0.50, 0.99):
+            pos = q * nm1
+            lo = np.floor(pos).astype(np.int64)
+            hi = np.ceil(pos).astype(np.int64)
+            frac = pos - lo
+            v_lo = sx_valid[row_arange, lo]
+            v_hi = sx_valid[row_arange, hi]
+            q_out.append(v_lo + frac * (v_hi - v_lo))
+        q01_v, q50_v, q99_v = q_out
+
+        # Mean and population std (ddof=0) over x_mask
+        xm_sub = x_mask[x_rows]
+        f_sub = factor_arr[x_rows]
+        with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+            f_mean_v = np.where(xm_sub, f_sub, 0.0).sum(axis=1) / nx_valid
+            diff_v = np.where(xm_sub, f_sub - f_mean_v[:, None], 0.0)
+            f_std_v = np.sqrt((diff_v * diff_v).sum(axis=1) / nx_valid)
+
+        bad_dist = ~(
+            np.isfinite(f_mean_v)
+            & np.isfinite(f_std_v)
+            & np.isfinite(q01_v)
+            & np.isfinite(q50_v)
+            & np.isfinite(q99_v)
+        )
+        if np.any(bad_dist):
+            bad_pos = int(x_rows[int(np.flatnonzero(bad_dist)[0])])
+            raise FloatingPointError(
+                f"Non-finite factor distribution statistic on {dates[bad_pos].date().isoformat()}."
+            )
+
+        factor_mean_arr[x_rows] = f_mean_v
+        factor_std_arr[x_rows] = f_std_v
+        p01_arr[x_rows] = q01_v
+        p50_arr[x_rows] = q50_v
+        p99_arr[x_rows] = q99_v
+
+    # 6. Vectorized daily IC eligibility, constant-input check, and IC computation
     ic_arr = np.full(n_dates, np.nan, dtype=np.float64)
-    spread_arr = np.full(n_dates, np.nan, dtype=np.float64)
-    mono_arr = np.full(n_dates, np.nan, dtype=np.float64)
-
     ic_reasons: list[object] = [pd.NA] * n_dates
-    spread_reasons: list[object] = [pd.NA] * n_dates
-    mono_reasons: list[object] = [pd.NA] * n_dates
-
-    # Pre-allocate by_group arrays (n_dates * v_groups rows)
-    total_group_rows = n_dates * v_groups
-    bg_n_members = np.zeros(total_group_rows, dtype=np.int64)
-    bg_n_returns = np.zeros(total_group_rows, dtype=np.int64)
-    bg_mean_return = np.full(total_group_rows, np.nan, dtype=np.float64)
-    bg_reasons: list[object] = [pd.NA] * total_group_rows
-
-    # Masked panels for quant_core.evaluation.cross_sectional_ic
-    ic_factor_masked = np.full((n_dates, n_cols), np.nan, dtype=np.float64)
-    ic_fwd_masked = np.full((n_dates, n_cols), np.nan, dtype=np.float64)
     ic_valid_row = np.zeros(n_dates, dtype=bool)
 
-    for i in range(n_dates):
-        date_str = dates[i].date().isoformat()
-        u_mask = elig_arr[i]
-        f_row = factor_arr[i]
-        r_row = fwd_arr[i]
-
-        x_mask = u_mask & ~np.isnan(f_row)
-        p_mask = x_mask & ~np.isnan(r_row)
-
-        n_u = int(u_mask.sum())
-        n_x = int(x_mask.sum())
-        n_p = int(p_mask.sum())
-
-        n_eligible_arr[i] = n_u
-        n_factor_arr[i] = n_x
-        n_pairs_arr[i] = n_p
-
-        if n_u > 0:
-            factor_cov_arr[i] = n_x / n_u
-        if n_x > 0:
-            label_cov_arr[i] = n_p / n_x
-            x_vals = f_row[x_mask]
-            n_unique_arr[i] = int(np.unique(x_vals).size)
-            f_mean = float(np.mean(x_vals))
-            f_std = float(np.std(x_vals, ddof=0))
-            q01, q50, q99 = np.quantile(x_vals, [0.01, 0.50, 0.99], method="linear")
-            if not (
-                math.isfinite(f_mean)
-                and math.isfinite(f_std)
-                and math.isfinite(float(q01))
-                and math.isfinite(float(q50))
-                and math.isfinite(float(q99))
-            ):
-                raise FloatingPointError(f"Non-finite factor distribution statistic on {date_str}.")
-            factor_mean_arr[i] = f_mean
-            factor_std_arr[i] = f_std
-            p01_arr[i] = float(q01)
-            p50_arr[i] = float(q50)
-            p99_arr[i] = float(q99)
+    ic_cand = n_pairs_arr >= v_min_obs
+    for i in np.flatnonzero(~ic_cand):
+        idx = int(i)
+        if n_eligible_arr[idx] == 0:
+            ic_reasons[idx] = "NO_ELIGIBLE"
+        elif n_factor_arr[idx] == 0:
+            ic_reasons[idx] = "NO_FACTOR"
         else:
-            n_unique_arr[i] = 0
+            ic_reasons[idx] = "TOO_FEW_PAIRS"
 
-        # Daily IC eligibility and raw-value near-constant check
-        if n_u == 0:
-            ic_reasons[i] = "NO_ELIGIBLE"
-        elif n_x == 0:
-            ic_reasons[i] = "NO_FACTOR"
-        elif n_p < v_min_obs:
-            ic_reasons[i] = "TOO_FEW_PAIRS"
-        else:
-            f_p = f_row[p_mask]
-            r_p = r_row[p_mask]
-            std_f = float(np.std(f_p, ddof=0))
-            std_r = float(np.std(r_p, ddof=0))
-            if not (math.isfinite(std_f) and math.isfinite(std_r)):
-                raise FloatingPointError(f"Non-finite paired std during IC check on {date_str}.")
-            if std_f < STD_TOL or std_r < STD_TOL:
-                ic_reasons[i] = "CONSTANT_INPUT"
-            else:
-                ic_factor_masked[i, p_mask] = f_p
-                ic_fwd_masked[i, p_mask] = r_p
-                ic_valid_row[i] = True
+    if np.any(ic_cand):
+        cand_idx = np.flatnonzero(ic_cand)
+        pm_sub = p_mask[cand_idx]
+        fp_sub = factor_arr[cand_idx]
+        rp_sub = fwd_arr[cand_idx]
+        np_sub = n_pairs_arr[cand_idx].astype(np.float64)
 
-        # Cross-sectional grouping (strictly independent of forward_returns)
-        labels, grp_fail_reason = assign_cross_section_groups(
-            f_row, u_mask, v_groups, date_label=date_str
-        )
-        base = i * v_groups
-        day_group_reasons: list[str | None] = [None] * v_groups
-        day_group_means = np.full(v_groups, np.nan, dtype=np.float64)
+        with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+            mf = np.where(pm_sub, fp_sub, 0.0).sum(axis=1) / np_sub
+            mr = np.where(pm_sub, rp_sub, 0.0).sum(axis=1) / np_sub
+            df_p = np.where(pm_sub, fp_sub - mf[:, None], 0.0)
+            dr_p = np.where(pm_sub, rp_sub - mr[:, None], 0.0)
+            std_f = np.sqrt((df_p * df_p).sum(axis=1) / np_sub)
+            std_r = np.sqrt((dr_p * dr_p).sum(axis=1) / np_sub)
 
-        if grp_fail_reason is not None:
-            for g_idx in range(v_groups):
-                bg_reasons[base + g_idx] = grp_fail_reason
-                day_group_reasons[g_idx] = grp_fail_reason
-        else:
-            for g_idx in range(v_groups):
-                g_num = g_idx + 1
-                m_mask = labels == g_num
-                n_mem = int(m_mask.sum())
-                bg_n_members[base + g_idx] = n_mem
+        bad_pstd = ~(np.isfinite(std_f) & np.isfinite(std_r))
+        if np.any(bad_pstd):
+            bad_pos = int(cand_idx[int(np.flatnonzero(bad_pstd)[0])])
+            raise FloatingPointError(
+                f"Non-finite paired std during IC check on {dates[bad_pos].date().isoformat()}."
+            )
 
-                if n_mem == 0:
-                    bg_n_returns[base + g_idx] = 0
-                    bg_reasons[base + g_idx] = "EMPTY_GROUP"
-                    day_group_reasons[g_idx] = "EMPTY_GROUP"
-                    continue
+        const_p = (std_f < STD_TOL) | (std_r < STD_TOL)
+        for loc in np.flatnonzero(const_p):
+            ic_reasons[int(cand_idx[int(loc)])] = "CONSTANT_INPUT"
 
-                ret_mask = m_mask & ~np.isnan(r_row)
-                n_ret = int(ret_mask.sum())
-                bg_n_returns[base + g_idx] = n_ret
-
-                if n_p < v_min_obs:
-                    bg_reasons[base + g_idx] = "TOO_FEW_PAIRS"
-                    day_group_reasons[g_idx] = "TOO_FEW_PAIRS"
-                elif n_ret < n_mem:
-                    bg_reasons[base + g_idx] = "MISSING_LABEL"
-                    day_group_reasons[g_idx] = "MISSING_LABEL"
-                else:
-                    g_mean = float(np.mean(r_row[m_mask]))
-                    if not math.isfinite(g_mean):
-                        raise FloatingPointError(
-                            f"Non-finite mean return for group {g_num} on {date_str}."
-                        )
-                    bg_mean_return[base + g_idx] = g_mean
-                    day_group_means[g_idx] = g_mean
-
-        # Daily spread (end groups 1 and G only)
-        low_reason = day_group_reasons[0]
-        high_reason = day_group_reasons[v_groups - 1]
-        if low_reason is None and high_reason is None:
-            sp_val = float(day_group_means[v_groups - 1] - day_group_means[0])
-            if not math.isfinite(sp_val):
-                raise FloatingPointError(f"Non-finite spread on {date_str}.")
-            spread_arr[i] = sp_val
-        else:
-            sp_reason = _first_group_reason([low_reason, high_reason])
-            spread_reasons[i] = sp_reason if sp_reason is not None else pd.NA
-
-        # Daily monotonicity (all groups 1..G)
-        all_grp_reason = _first_group_reason(day_group_reasons)
-        if all_grp_reason is not None:
-            mono_reasons[i] = all_grp_reason
-        else:
-            m_val, m_reason = _group_monotonicity(day_group_means, date_str)
-            mono_arr[i] = m_val
-            mono_reasons[i] = m_reason if m_reason is not None else pd.NA
-
-    # Vectorized IC computation via quant_core on non-degenerate rows
-    if np.any(ic_valid_row):
-        valid_indices = np.flatnonzero(ic_valid_row)
-        sub_dates = dates[valid_indices]
-        ic_f_df = pd.DataFrame(ic_factor_masked[valid_indices], index=sub_dates, columns=symbols)
-        ic_r_df = pd.DataFrame(ic_fwd_masked[valid_indices], index=sub_dates, columns=symbols)
-        qc_ic = cross_sectional_ic(
-            ic_f_df,
-            ic_r_df,
-            method=v_method,
-            min_observations=v_min_obs,
-        )
-        computed = qc_ic.to_numpy(dtype=np.float64, copy=False)
-        for pos, val in zip(valid_indices, computed, strict=True):
-            if not math.isfinite(float(val)):
+        ok_local = np.flatnonzero(~const_p)
+        if ok_local.size > 0:
+            valid_indices = cand_idx[ok_local]
+            ic_valid_row[valid_indices] = True
+            computed = _vectorized_masked_corr(
+                fp_sub[ok_local],
+                rp_sub[ok_local],
+                pm_sub[ok_local],
+                v_method,
+            )
+            bad_ic = ~np.isfinite(computed)
+            if np.any(bad_ic):
+                bad_pos = int(valid_indices[int(np.flatnonzero(bad_ic)[0])])
                 raise FloatingPointError(
-                    f"Non-finite IC computed on {dates[pos].date().isoformat()}."
+                    f"Non-finite IC computed on {dates[bad_pos].date().isoformat()}."
                 )
-            ic_arr[pos] = float(val)
+            ic_arr[valid_indices] = computed
+
+    # 7. Vectorized cross-sectional grouping (strictly independent of forward_returns)
+    labels_2d, grp_fail_reasons = assign_cross_section_groups_batch(
+        factor_arr,
+        elig_arr,
+        v_groups,
+        dates=dates,
+        r2_precomputed=r2_all,
+        pop_std_precomputed=factor_std_arr,
+    )
+
+    # Per-(date, group) stats in shape (n_dates, v_groups)
+    bg_n_mem_2d = np.zeros((n_dates, v_groups), dtype=np.int64)
+    bg_n_ret_2d = np.zeros((n_dates, v_groups), dtype=np.int64)
+    bg_mean_2d = np.full((n_dates, v_groups), np.nan, dtype=np.float64)
+    bg_rc_2d = np.full((n_dates, v_groups), _NO_REASON_CODE, dtype=np.int64)
+
+    grp_ok_mask = np.array([r is None for r in grp_fail_reasons], dtype=bool)
+    for i in np.flatnonzero(~grp_ok_mask):
+        idx = int(i)
+        r_str = grp_fail_reasons[idx]
+        assert r_str is not None
+        bg_rc_2d[idx, :] = _GROUP_REASON_ORDER[r_str]
+
+    if np.any(grp_ok_mask):
+        ok_g_idx = np.flatnonzero(grp_ok_mask)
+        lbl_ok = labels_2d[ok_g_idx]
+        fwd_ok = fwd_arr[ok_g_idx]
+        fval_ok = fwd_valid[ok_g_idx]
+        too_few_p_ok = n_pairs_arr[ok_g_idx] < v_min_obs
+
+        for g_idx in range(v_groups):
+            g_num = g_idx + 1
+            m_mask = lbl_ok == g_num
+            n_mem = m_mask.sum(axis=1, dtype=np.int64)
+            ret_mask = m_mask & fval_ok
+            n_ret = ret_mask.sum(axis=1, dtype=np.int64)
+
+            bg_n_mem_2d[ok_g_idx, g_idx] = n_mem
+            bg_n_ret_2d[ok_g_idx, g_idx] = n_ret
+
+            empty_g = n_mem == 0
+            too_few_g = (~empty_g) & too_few_p_ok
+            miss_lbl_g = (~empty_g) & (~too_few_p_ok) & (n_ret < n_mem)
+            valid_g = (~empty_g) & (~too_few_p_ok) & (n_ret == n_mem)
+
+            rc_col = np.full(ok_g_idx.size, _NO_REASON_CODE, dtype=np.int64)
+            rc_col[empty_g] = _GROUP_REASON_ORDER["EMPTY_GROUP"]
+            rc_col[too_few_g] = _GROUP_REASON_ORDER["TOO_FEW_PAIRS"]
+            rc_col[miss_lbl_g] = _GROUP_REASON_ORDER["MISSING_LABEL"]
+            bg_rc_2d[ok_g_idx, g_idx] = rc_col
+
+            if np.any(valid_g):
+                vg_local = np.flatnonzero(valid_g)
+                with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+                    g_means = (
+                        np.where(m_mask[vg_local], fwd_ok[vg_local], 0.0).sum(axis=1)
+                        / n_mem[vg_local]
+                    )
+                bad_gm = ~np.isfinite(g_means)
+                if np.any(bad_gm):
+                    bad_pos = int(ok_g_idx[int(vg_local[int(np.flatnonzero(bad_gm)[0])])])
+                    raise FloatingPointError(
+                        f"Non-finite mean return for group {g_num} on {dates[bad_pos].date().isoformat()}."
+                    )
+                bg_mean_2d[ok_g_idx[vg_local], g_idx] = g_means
+
+    # 8. Vectorized daily spread (end groups 1 and G only)
+    spread_arr = np.full(n_dates, np.nan, dtype=np.float64)
+    spread_reasons: list[object] = [pd.NA] * n_dates
+    low_rc = bg_rc_2d[:, 0]
+    high_rc = bg_rc_2d[:, v_groups - 1]
+    sp_ok = (low_rc == _NO_REASON_CODE) & (high_rc == _NO_REASON_CODE)
+
+    if np.any(sp_ok):
+        sp_idx = np.flatnonzero(sp_ok)
+        sp_vals = bg_mean_2d[sp_idx, v_groups - 1] - bg_mean_2d[sp_idx, 0]
+        bad_sp = ~np.isfinite(sp_vals)
+        if np.any(bad_sp):
+            bad_pos = int(sp_idx[int(np.flatnonzero(bad_sp)[0])])
+            raise FloatingPointError(
+                f"Non-finite spread on {dates[bad_pos].date().isoformat()}."
+            )
+        spread_arr[sp_idx] = sp_vals
+
+    for i in np.flatnonzero(~sp_ok):
+        idx = int(i)
+        rc = min(int(low_rc[idx]), int(high_rc[idx]))
+        if rc != _NO_REASON_CODE:
+            spread_reasons[idx] = _GROUP_REASON_CODES[rc]
+
+    # 9. Vectorized daily monotonicity (all groups 1..G)
+    mono_arr = np.full(n_dates, np.nan, dtype=np.float64)
+    mono_reasons: list[object] = [pd.NA] * n_dates
+    min_rc_all = bg_rc_2d.min(axis=1)
+    mono_ok = min_rc_all == _NO_REASON_CODE
+
+    for i in np.flatnonzero(~mono_ok):
+        idx = int(i)
+        mono_reasons[idx] = _GROUP_REASON_CODES[int(min_rc_all[idx])]
+
+    if np.any(mono_ok):
+        m_idx = np.flatnonzero(mono_ok)
+        gm_sub = bg_mean_2d[m_idx]
+        with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+            gm_mean = gm_sub.mean(axis=1, keepdims=True)
+            gm_std = np.sqrt(((gm_sub - gm_mean) ** 2).mean(axis=1))
+
+        bad_mstd = ~np.isfinite(gm_std)
+        if np.any(bad_mstd):
+            bad_pos = int(m_idx[int(np.flatnonzero(bad_mstd)[0])])
+            raise FloatingPointError(
+                f"Non-finite group return standard deviation on {dates[bad_pos].date().isoformat()}."
+            )
+
+        const_gm = gm_std < STD_TOL
+        for loc in np.flatnonzero(const_gm):
+            mono_reasons[int(m_idx[int(loc)])] = "CONSTANT_GROUP_RETURNS"
+
+        m_valid_local = np.flatnonzero(~const_gm)
+        if m_valid_local.size > 0:
+            gm_v = gm_sub[m_valid_local]
+            valid_ones = np.ones(gm_v.shape, dtype=bool)
+            r2_g, _, _ = average_rank_times_two_2d(gm_v, valid_ones)
+            ranks_g = r2_g.astype(np.float64) * 0.5
+            g_seq = np.arange(1, v_groups + 1, dtype=np.float64)
+            dx = g_seq - g_seq.mean()
+            dx_ss = float(np.dot(dx, dx))
+            dy = ranks_g - ranks_g.mean(axis=1, keepdims=True)
+            dy_ss = (dy * dy).sum(axis=1)
+            denom = np.sqrt(dx_ss * dy_ss)
+            zero_d = denom <= 0.0
+            for loc in np.flatnonzero(zero_d):
+                mono_reasons[int(m_idx[int(m_valid_local[int(loc)])])] = "CONSTANT_GROUP_RETURNS"
+            nz_local = np.flatnonzero(~zero_d)
+            if nz_local.size > 0:
+                corr_m = (dy[nz_local] @ dx) / denom[nz_local]
+                bad_mc = ~np.isfinite(corr_m)
+                if np.any(bad_mc):
+                    bad_pos = int(
+                        m_idx[int(m_valid_local[int(nz_local[int(np.flatnonzero(bad_mc)[0])])])]
+                    )
+                    raise FloatingPointError(
+                        f"Non-finite monotonicity on {dates[bad_pos].date().isoformat()}."
+                    )
+                mono_arr[m_idx[m_valid_local[nz_local]]] = np.clip(corr_m, -1.0, 1.0)
+
+    # Flatten by_group arrays
+    bg_rc_flat = bg_rc_2d.ravel()
+    bg_reasons: list[object] = [
+        pd.NA if rc == _NO_REASON_CODE else _GROUP_REASON_CODES[int(rc)] for rc in bg_rc_flat
+    ]
 
     daily = pd.DataFrame(
         {
@@ -328,9 +442,9 @@ def evaluate(
     )
     by_group = pd.DataFrame(
         {
-            "n_members": bg_n_members,
-            "n_returns": bg_n_returns,
-            "mean_return": bg_mean_return,
+            "n_members": bg_n_mem_2d.ravel(),
+            "n_returns": bg_n_ret_2d.ravel(),
+            "mean_return": bg_mean_2d.ravel(),
             "reason": pd.Series(bg_reasons, index=bg_index, dtype="string"),
         },
         index=bg_index,

@@ -47,12 +47,12 @@ def solve_rebalance(
     buy_rate, sell_rate : float
         Linear transaction cost rates in ``[0, 1)``.
     """
-    v_total = cash_before + float(a_pre.sum())
+    a_sum = float(a_pre.sum())
+    v_total = cash_before + a_sum
     if not math.isfinite(v_total) or v_total <= 0.0:
         raise ArithmeticError(f"Pre-trade value V must be positive and finite, got {v_total}.")
 
     w_sum = float(target_weights.sum())
-    a_sum = float(a_pre.sum())
 
     if buy_rate == 0.0 and sell_rate == 0.0:
         z_val = v_total
@@ -65,32 +65,53 @@ def solve_rebalance(
     else:
         # Check Z = V first (handles zero-trade or zero-cost-direction cases)
         diff_v = v_total * target_weights - a_pre
-        fee_at_v = buy_rate * float(np.maximum(diff_v, 0.0).sum()) + sell_rate * float(
-            np.maximum(-diff_v, 0.0).sum()
-        )
+        buy_mask = diff_v > 0.0
+        b_v = float(diff_v[buy_mask].sum())
+        s_v = float((-diff_v[~buy_mask]).sum())
+        fee_at_v = buy_rate * b_v + sell_rate * s_v
         if fee_at_v == 0.0:
             z_val = v_total
         else:
-            # Monotone bisection on ratio = Z / V in [0, 1]
-            # f(Z) = Z + b*B(Z) + c*S(Z) - V has f(0) < 0 and f(V) > 0, slope >= 1 - c > 0.
+            # f(Z) = Z + b*B(Z) + c*S(Z) - V is strictly increasing and piecewise linear
+            # with slope f'(Z) = 1 + b * sum_{buy}(w) - c * sum_{sell}(w) >= 1 - c > 0.
+            # Safeguarded piecewise-linear Newton converges in 1-3 iterations; falls back
+            # to bisection if a Newton step leaves (lo, hi).
             lo = 0.0
-            hi = 1.0
-            z_val = v_total
+            hi = v_total
             bisect_tol = BISECTION_RTOL * v_total
+            # Exact linear step from Z = V using active buy/sell partition at Z = V
+            slope_v = (
+                1.0
+                + buy_rate * float(target_weights[buy_mask].sum())
+                - sell_rate * float(target_weights[~buy_mask].sum())
+            )
+            z_cand = v_total - fee_at_v / slope_v if slope_v > 0.0 else 0.5 * v_total
+            if not (lo < z_cand < hi):
+                z_cand = 0.5 * (lo + hi)
+            z_val = z_cand
+
             for _ in range(MAX_BISECTION_STEPS):
-                mid = 0.5 * (lo + hi)
-                z_mid = mid * v_total
-                diff = z_mid * target_weights - a_pre
-                b_mid = float(np.maximum(diff, 0.0).sum())
-                s_mid = float(np.maximum(-diff, 0.0).sum())
-                residual = z_mid + buy_rate * b_mid + sell_rate * s_mid - v_total
-                z_val = z_mid
-                if abs(residual) <= bisect_tol or (hi - lo) <= _BISECTION_BRACKET_EPS:
+                diff = z_val * target_weights - a_pre
+                b_mask = diff > 0.0
+                b_mid = float(diff[b_mask].sum())
+                s_mid = float((-diff[~b_mask]).sum())
+                residual = z_val + buy_rate * b_mid + sell_rate * s_mid - v_total
+                if abs(residual) <= bisect_tol or (hi - lo) <= _BISECTION_BRACKET_EPS * v_total:
                     break
                 if residual < 0.0:
-                    lo = mid
+                    lo = z_val
                 else:
-                    hi = mid
+                    hi = z_val
+
+                slope = (
+                    1.0
+                    + buy_rate * float(target_weights[b_mask].sum())
+                    - sell_rate * float(target_weights[~b_mask].sum())
+                )
+                z_next = z_val - residual / slope if slope > 0.0 else 0.5 * (lo + hi)
+                if not (lo < z_next < hi):
+                    z_next = 0.5 * (lo + hi)
+                z_val = z_next
 
     a_post = z_val * target_weights
     trade_values = a_post - a_pre
