@@ -112,6 +112,13 @@ src/factor_evaluation/
     portfolios.py        factor_portfolios、日历与调仓
     _settlement.py       市值漂移、费用求解与资产守恒
     performance.py       summarize_portfolios
+    research.py          半衰期、中性化、消融对比、多重检验与容量压力
+    slices.py            条件切片评估、配对/Welch 差值检验与因果门控
+    screening.py         9 年 PIT 反过拟合因子初筛与聚类去重
+    governance.py        因果收缩 IR 权重、安慰剂、块自助法、DSR 与 CSCV PBO
+    orthogonality.py     向量化截面相关矩阵、对称/序贯正交与簇权重硬上限
+    attribution.py       Fama-MacBeth WLS 纯 Alpha 归因与因果拥挤度监控
+    admission.py         五项硬准入漏斗与滚动样本外生命周期状态机
     py.typed
 tests/
     unit/                公式、边界和字段

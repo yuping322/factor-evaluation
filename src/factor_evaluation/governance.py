@@ -135,14 +135,16 @@ def shrunk_ir_weights(
         else:
             target = raw_ir / ir_sum
 
-        # Project onto bounded simplex [min_weight, max_weight], sum = 1
-        for _ in range(10):
-            target = np.clip(target, min_weight, max_weight)
-            s = float(target.sum())
-            if s > 0.0:
-                target = target / s
-        target = np.clip(target, min_weight, max_weight)
-        target = target / float(target.sum())
+        # Exact Euclidean projection onto bounded simplex {w in [min_w, max_w]: sum(w) = 1}
+        lo_tau = float(np.min(target)) - max_weight
+        hi_tau = float(np.max(target)) - min_weight
+        for _ in range(64):
+            mid_tau = 0.5 * (lo_tau + hi_tau)
+            if float(np.clip(target - mid_tau, min_weight, max_weight).sum()) > 1.0:
+                lo_tau = mid_tau
+            else:
+                hi_tau = mid_tau
+        target = np.clip(target - 0.5 * (lo_tau + hi_tau), min_weight, max_weight)
 
         cur_w = (1.0 - ema_alpha) * prev_w + ema_alpha * target
         cur_w = cur_w / float(cur_w.sum())
@@ -182,12 +184,19 @@ def placebo_test(
     if n_holdings < 1:
         raise ValueError("n_holdings must be >= 1")
 
-    obs_clean = observed_returns.dropna()
+    obs_clean = observed_returns.replace([np.inf, -np.inf], np.nan).dropna()
+    if len(obs_clean) < 2:
+        raise ValueError("observed_returns must contain at least 2 finite observations")
     dates = obs_clean.index
     obs_arr = obs_clean.to_numpy(dtype=np.float64, copy=False)
     obs_cagr, obs_sharpe = _annualized_cagr_sharpe(obs_arr, periods_per_year)
 
-    ar = asset_returns.reindex(index=dates).fillna(0.0).to_numpy(dtype=np.float64, copy=False)
+    ar = (
+        asset_returns.reindex(index=dates)
+        .replace([np.inf, -np.inf], np.nan)
+        .fillna(0.0)
+        .to_numpy(dtype=np.float64, copy=False)
+    )
     rebal = pd.DatetimeIndex([d for d in rebalance_dates if d <= dates[-1]])
     elig_rebal = eligible_mask.reindex(index=rebal, columns=asset_returns.columns).fillna(False).to_numpy(dtype=bool)
 
