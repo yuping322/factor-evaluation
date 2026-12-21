@@ -329,3 +329,49 @@ def test_leading_warmup_nan_rows_trimmed_cleanly() -> None:
     )
     assert res_sparse.gates[0].passed is False
     assert res_sparse.route == "REJECT"
+
+
+def test_cross_module_adversarial_edge_cases() -> None:
+    """Verify non-positive close sanitization, ineligible-inf masking, collinear WLS, and screening dedup guard."""
+    import pytest
+
+    from factor_evaluation import screening
+
+    _, _, close, good_factor, _, elig = _make_persistent_panel(seed=808, n_dates=300, n_assets=35)
+
+    # 1. Non-positive close bad tick (0.0) must not crash with inf
+    close_bad = close.copy()
+    close_bad.iloc[40, 0] = 0.0
+    res_bad = fe.audit_factor_admission("bad_tick", good_factor, close_bad, eligible=elig, direction=1)
+    assert res_bad.route == "MAIN_POOL"
+
+    # 2. inf on ineligible cell is masked cleanly, while inf on eligible cell raises ValueError
+    fac_inelig_inf = good_factor.copy()
+    elig_mask = elig.copy()
+    elig_mask.iloc[20, 0] = False
+    fac_inelig_inf.iloc[20, 0] = np.inf
+    res_inelig = fe.audit_factor_admission("inelig_inf", fac_inelig_inf, close, eligible=elig_mask, direction=1)
+    assert res_inelig.route == "MAIN_POOL"
+
+    fac_elig_inf = good_factor.copy()
+    fac_elig_inf.iloc[20, 0] = np.inf
+    with pytest.raises(ValueError, match="infinite"):
+        fe.audit_factor_admission("elig_inf", fac_elig_inf, close, eligible=elig, direction=1)
+
+    # 3. Empty horizons raises clear ValueError
+    with pytest.raises(ValueError, match="horizons"):
+        fe.audit_factor_admission("empty_h", good_factor, close, eligible=elig, horizons=())
+
+    # 4. pure_factor_returns with collinear styles and ridge=0.0 falls back to lstsq without LinAlgError
+    ret = close.pct_change(fill_method=None).iloc[1:]
+    f_sub = good_factor.iloc[1:]
+    pfr = fe.pure_factor_returns(f_sub, ret, {"s1": f_sub, "s2": f_sub * 2.0}, ridge=0.0)
+    assert pfr.n_dates > 0
+    assert np.isfinite(pfr.pure_sharpe)
+
+    # 5. apply_screening_gates rejects duplicate factor names
+    ic_s = pd.Series(np.random.default_rng(1).normal(0.02, 0.03, len(close)), index=close.index)
+    r1 = screening.evaluate_factor_robustness(ic_s, factor_name="dup_fac")
+    r2 = screening.evaluate_factor_robustness(ic_s * 0.5, factor_name="dup_fac")
+    with pytest.raises(ValueError, match="Duplicate"):
+        screening.apply_screening_gates([r1, r2])

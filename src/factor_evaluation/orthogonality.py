@@ -88,8 +88,8 @@ def _align_factor_dict(
 
     if eligible is not None:
         elig_arr = (
-            eligible.reindex(index=common_dates, columns=common_assets)
-            .fillna(False)
+            eligible.reindex(index=common_dates, columns=common_assets, fill_value=False)
+            .astype(bool)
             .to_numpy(dtype=bool, copy=False)
         )
     else:

@@ -99,8 +99,8 @@ def pure_factor_returns(
     ]
     if eligible is not None:
         elig_arr = (
-            eligible.reindex(index=common_dates, columns=common_assets)
-            .fillna(False)
+            eligible.reindex(index=common_dates, columns=common_assets, fill_value=False)
+            .astype(bool)
             .to_numpy(dtype=bool)
         )
     else:
@@ -156,7 +156,10 @@ def pure_factor_returns(
         xtx = xw.T @ xw
         reg = np.eye(n_cols, dtype=np.float64) * ridge
         reg[0, 0] = 0.0  # do not shrink intercept
-        beta = np.linalg.solve(xtx + reg, xw.T @ yw)
+        try:
+            beta = np.linalg.solve(xtx + reg, xw.T @ yw)
+        except np.linalg.LinAlgError:
+            beta = np.linalg.lstsq(xtx + reg, xw.T @ yw, rcond=None)[0]
 
         pure_list[t] = float(beta[1])
         if k_styles > 0:
@@ -262,8 +265,8 @@ def factor_crowding_metrics(
         else None
     )
     elig_arr = (
-        eligible.reindex(index=common_dates, columns=common_assets)
-        .fillna(False)
+        eligible.reindex(index=common_dates, columns=common_assets, fill_value=False)
+        .astype(bool)
         .to_numpy(dtype=bool)
         if eligible is not None
         else np.ones((len(common_dates), len(common_assets)), dtype=bool)

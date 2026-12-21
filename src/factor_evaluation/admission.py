@@ -353,7 +353,7 @@ def _evaluate_long_only_gate(
     Returns ``(top_cagr, top_active_excess, bottom_active_excess, ls_spread,
     monotonicity, group_cagrs)``.
     """
-    close_mtm = close.ffill()
+    close_mtm = close.where(close > 0.0).ffill()
     asset_returns = close_mtm.pct_change(fill_method=None)
     valid_dates = asset_returns.index[1:]
     if len(valid_dates) < max(20, primary_horizon + entry_shift + 2):
@@ -363,7 +363,7 @@ def _evaluate_long_only_gate(
     f_sub = factor_oriented.reindex(index=valid_dates)
     r_sub = asset_returns.reindex(index=valid_dates)
     # Never allow a stock with NaN return on day t (pre-IPO) to be selected
-    e_sub = eligible.reindex(index=valid_dates).fillna(False).astype(bool) & r_sub.notna()
+    e_sub = eligible.reindex(index=valid_dates, fill_value=False).astype(bool) & r_sub.notna()
     bench = r_sub.where(e_sub).mean(axis=1).fillna(0.0)
     decision_dates = pd.DatetimeIndex(valid_dates[::rebalance_every])
     if len(decision_dates) < 2:
@@ -487,15 +487,19 @@ def audit_factor_admission(
         raise ValueError(f"primary_horizon must be >= 1, got {primary_horizon}")
     if min_cross_section < 2:
         raise ValueError(f"min_cross_section must be >= 2, got {min_cross_section}")
+    if not horizons or any((not isinstance(h, int) or h < 1) for h in horizons):
+        raise ValueError(f"horizons must be a non-empty tuple of positive integers, got {horizons!r}")
 
     common_dates = factor.index.intersection(close.index).intersection(eligible.index).sort_values()
     common_assets = factor.columns.intersection(close.columns).intersection(eligible.columns)
     if len(common_dates) == 0 or len(common_assets) == 0:
         raise ValueError("No overlapping dates or assets across factor, close, and eligible")
 
-    f_al = factor.reindex(index=common_dates, columns=common_assets)
-    c_al = close.reindex(index=common_dates, columns=common_assets)
-    e_al = eligible.reindex(index=common_dates, columns=common_assets).fillna(False).astype(bool)
+    e_al = eligible.reindex(index=common_dates, columns=common_assets, fill_value=False).astype(bool)
+    f_al = factor.reindex(index=common_dates, columns=common_assets).where(e_al)
+    c_al = close.reindex(index=common_dates, columns=common_assets).where(
+        close.reindex(index=common_dates, columns=common_assets) > 0.0
+    )
 
     # Trim leading rolling-warmup dates before the factor's first valid cross-section
     # so natural warmup NaNs (e.g. 60d/120d rolling factors) neither distort Gate 1
@@ -821,8 +825,9 @@ def audit_factor_batch(
     global_dir: Literal[1, -1] | None = audit_kwargs.pop("direction", None)
 
     # 1. Pre-score all-phase non-overlapping ICIR to establish deterministic greedy priority
-    c_entry = close.shift(-entry_shift) if entry_shift > 0 else close
-    fwd_primary = close.shift(-(entry_shift + primary_horizon)) / c_entry - 1.0
+    close_pos = close.where(close > 0.0)
+    c_entry = close_pos.shift(-entry_shift) if entry_shift > 0 else close_pos
+    fwd_primary = close_pos.shift(-(entry_shift + primary_horizon)) / c_entry - 1.0
     priorities: list[tuple[float, str]] = []
     raw_pvals: dict[str, float | None] = {}
 
@@ -835,7 +840,7 @@ def audit_factor_batch(
             continue
         f_al = f_df.reindex(index=common_dates, columns=common_assets)
         r_al = fwd_primary.reindex(index=common_dates, columns=common_assets)
-        e_al = eligible.reindex(index=common_dates, columns=common_assets).fillna(False).astype(bool)
+        e_al = eligible.reindex(index=common_dates, columns=common_assets, fill_value=False).astype(bool)
         daily_ic = _daily_rank_ic(f_al, r_al, e_al, min_cross_section=min_cross_section)
         med_icir, _, _, _, p_val = _phase_averaged_non_overlapping_stats(daily_ic, primary_horizon)
         cand_dir = directions.get(name, global_dir) if directions else global_dir

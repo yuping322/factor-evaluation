@@ -275,6 +275,8 @@ def apply_screening_gates(
 
     if df.empty:
         return df
+    if not df["factor"].astype(str).is_unique:
+        raise ValueError("Duplicate factor names detected in apply_screening_gates; factor names must be unique.")
 
     p_map: dict[str, float | None] = {}
     for row in df.itertuples(index=False):

@@ -198,7 +198,7 @@ def placebo_test(
         .to_numpy(dtype=np.float64, copy=False)
     )
     rebal = pd.DatetimeIndex([d for d in rebalance_dates if d <= dates[-1]])
-    elig_rebal = eligible_mask.reindex(index=rebal, columns=asset_returns.columns).fillna(False).to_numpy(dtype=bool)
+    elig_rebal = eligible_mask.reindex(index=rebal, columns=asset_returns.columns, fill_value=False).astype(bool).to_numpy(dtype=bool)
 
     slices: list[tuple[np.ndarray, np.ndarray]] = []
     for i, dt in enumerate(rebal):
