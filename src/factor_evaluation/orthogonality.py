@@ -12,6 +12,8 @@ from dataclasses import dataclass
 import numpy as np
 import pandas as pd
 
+from factor_evaluation._validate import validate_float, validate_int, validate_unique_axes
+
 
 @dataclass(frozen=True)
 class CrossSectionalCorrelationResult:
@@ -65,15 +67,9 @@ def _align_factor_dict(
         raise ValueError("factors dictionary must be non-empty")
 
     for name, df in factors.items():
-        if not df.index.is_unique:
-            raise ValueError(f"Factor {name!r} index must not contain duplicate labels")
-        if not df.columns.is_unique:
-            raise ValueError(f"Factor {name!r} columns must not contain duplicate labels")
+        validate_unique_axes(df, f"factors[{name!r}]")
     if eligible is not None:
-        if not eligible.index.is_unique:
-            raise ValueError("eligible index must not contain duplicate labels")
-        if not eligible.columns.is_unique:
-            raise ValueError("eligible columns must not contain duplicate labels")
+        validate_unique_axes(eligible, "eligible")
 
     names = list(factors.keys())
     common_dates = factors[names[0]].index
@@ -162,8 +158,8 @@ def factor_correlation_matrix(
     """
     if method not in ("spearman", "pearson"):
         raise ValueError(f"method must be 'spearman' or 'pearson', got {method!r}")
-    if not (0.0 < corr_threshold <= 1.0):
-        raise ValueError("corr_threshold must lie in (0, 1]")
+    corr_threshold = validate_float(corr_threshold, "corr_threshold", min_exclusive=0.0, max_inclusive=1.0)
+    min_cross_section = validate_int(min_cross_section, "min_cross_section", min_value=2)
 
     names, common_dates, _, arrays, elig_arr = _align_factor_dict(factors, eligible)
     k = len(names)
@@ -464,8 +460,7 @@ def cluster_capped_weights(
     """
     if not factor_weights:
         raise ValueError("factor_weights must be non-empty")
-    if max_cluster_weight <= 0.0 or max_cluster_weight > 1.0:
-        raise ValueError("max_cluster_weight must lie in (0, 1]")
+    max_cluster_weight = validate_float(max_cluster_weight, "max_cluster_weight", min_exclusive=0.0, max_inclusive=1.0)
 
     missing = [f for f in factor_weights if f not in cluster_map]
     if missing:

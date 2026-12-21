@@ -10,6 +10,7 @@ import numpy as np
 import pandas as pd
 from quant_core.evaluation import newey_west_tstat
 
+from factor_evaluation._validate import validate_float, validate_int
 from factor_evaluation.research import adjust_pvalues
 
 
@@ -285,7 +286,7 @@ def apply_screening_gates(
 
     adj = adjust_pvalues(p_map, method=config.fdr_method)
     adj_map = dict(zip(adj["hypothesis_id"], adj["adjusted_p"], strict=True))
-    df["fdr_q"] = df["factor"].map(adj_map).astype(float)
+    df["fdr_q"] = df["factor"].astype(str).map(adj_map).astype(float)
 
     statuses: list[str] = []
     reasons_list: list[str] = []
@@ -297,6 +298,8 @@ def apply_screening_gates(
 
         if int(row.n_obs) < config.min_obs or int(row.n_years) < config.min_years:
             reasons.append("SHORT_HISTORY")
+        if not math.isfinite(float(row.full_mean_ic)):
+            reasons.append("NON_FINITE_IC")
         if not math.isfinite(float(row.coverage)) or float(row.coverage) < config.min_coverage:
             reasons.append("LOW_COVERAGE")
         if not math.isfinite(float(row.full_nw_t)) or float(row.full_nw_t) < config.min_abs_nw_t:
@@ -347,8 +350,8 @@ def apply_screening_gates(
     df["reject_reasons"] = reasons_list
     df["warnings"] = warnings_list
     return df.sort_values(
-        by=["status", "robust_score"],
-        ascending=[True, False],
+        by=["status", "robust_score", "factor"],
+        ascending=[True, False, True],
         key=lambda col: col.map({"PASS": 0, "WATCH": 1, "REJECT": 2}) if col.name == "status" else col,
     ).reset_index(drop=True)
 
@@ -361,6 +364,8 @@ def cluster_and_deduplicate(
     min_periods: int = 200,
 ) -> pd.DataFrame:
     """Greedy correlation-based clustering to collapse parameter variants into independent families."""
+    corr_threshold = validate_float(corr_threshold, "corr_threshold", min_exclusive=0.0, max_inclusive=1.0)
+    min_periods = validate_int(min_periods, "min_periods", min_value=2)
     df = screened_df.copy()
     if df.empty:
         return df
@@ -378,10 +383,10 @@ def cluster_and_deduplicate(
     status_rank = {"PASS": 0, "WATCH": 1, "REJECT": 2}
     order_df = df[df["factor"].isin(valid_cols)].copy()
     order_df["_sr"] = order_df["status"].map(status_rank).fillna(9)
-    order_df = order_df.sort_values(by=["_sr", "robust_score"], ascending=[True, False])
+    order_df = order_df.sort_values(by=["_sr", "robust_score", "factor"], ascending=[True, False, True])
     ordered_factors = list(order_df["factor"])
 
-    sub_ic = ic_matrix[ordered_factors]
+    sub_ic = ic_matrix[ordered_factors].replace([np.inf, -np.inf], np.nan)
     corr_mat = sub_ic.corr(min_periods=min_periods).abs().to_numpy(dtype=np.float64)
     idx_map = {f: i for i, f in enumerate(ordered_factors)}
 

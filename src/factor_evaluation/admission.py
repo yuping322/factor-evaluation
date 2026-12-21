@@ -12,7 +12,7 @@ from typing import Any, Literal
 import numpy as np
 import pandas as pd
 
-from factor_evaluation._validate import validate_wide_frame_axes
+from factor_evaluation._validate import validate_float, validate_int, validate_wide_frame_axes
 from factor_evaluation.orthogonality import factor_correlation_matrix
 from factor_evaluation.performance import summarize_portfolios
 from factor_evaluation.portfolios import factor_portfolios
@@ -116,12 +116,12 @@ def evaluate_factor_lifecycle(
     - ``RETIRED``: trailing ``retire_months`` (24m) window fails AND trailing
       ``watchlist_months`` also fails.
     """
-    if watchlist_months < 1 or retire_months <= watchlist_months:
-        raise ValueError("Require 1 <= watchlist_months < retire_months")
-    if periods_per_month < 1:
-        raise ValueError("periods_per_month must be >= 1")
-    if horizon < 1:
-        raise ValueError("horizon must be >= 1")
+    watchlist_months = validate_int(watchlist_months, "watchlist_months", min_value=1)
+    retire_months = validate_int(retire_months, "retire_months", min_value=watchlist_months + 1)
+    periods_per_month = validate_int(periods_per_month, "periods_per_month", min_value=1)
+    horizon = validate_int(horizon, "horizon", min_value=1)
+    min_ic = validate_float(min_ic, "min_ic")
+    min_ir = validate_float(min_ir, "min_ir")
 
     clean = (
         ic_series.sort_index()
@@ -494,32 +494,30 @@ def audit_factor_admission(
        BOTH the benchmark (``bottom_active_excess <= -min_gate_short_avoidance``)
        AND the remaining groups ``Q2..Qn`` (``mean(Q2..Qn) - Q1 >= min_gate_short_avoidance``).
     """
-    if entry_shift < 0:
-        raise ValueError(f"entry_shift must be >= 0, got {entry_shift}")
-    if primary_horizon < 1:
-        raise ValueError(f"primary_horizon must be >= 1, got {primary_horizon}")
-    if min_cross_section < 2:
-        raise ValueError(f"min_cross_section must be >= 2, got {min_cross_section}")
-    if not horizons or any((not isinstance(h, int) or h < 1) for h in horizons):
+    entry_shift = validate_int(entry_shift, "entry_shift", min_value=0)
+    primary_horizon = validate_int(primary_horizon, "primary_horizon", min_value=1)
+    min_cross_section = validate_int(min_cross_section, "min_cross_section", min_value=2)
+    if not horizons or any((isinstance(h, (bool, np.bool_)) or not isinstance(h, (int, np.integer)) or int(h) < 1) for h in horizons):
         raise ValueError(f"horizons must be a non-empty tuple of positive integers, got {horizons!r}")
-    if direction is not None and direction not in (1, -1):
+    horizons = tuple(int(h) for h in horizons)
+    if direction is not None and (isinstance(direction, (bool, np.bool_)) or direction not in (1, -1)):
         raise ValueError(f"direction must be 1, -1, or None, got {direction!r}")
-    if not (0.0 <= min_coverage <= 1.0):
-        raise ValueError(f"min_coverage must lie in [0, 1], got {min_coverage}")
-    if not (0.0 < max_library_corr <= 1.0):
-        raise ValueError(f"max_library_corr must lie in (0, 1], got {max_library_corr}")
-    if min_icir < 0.0:
-        raise ValueError(f"min_icir must be >= 0, got {min_icir}")
-    if min_half_life_days < 0.0:
-        raise ValueError(f"min_half_life_days must be >= 0, got {min_half_life_days}")
-    if n_groups < 2:
-        raise ValueError(f"n_groups must be >= 2, got {n_groups}")
-    if rebalance_every is not None and rebalance_every < 1:
-        raise ValueError(f"rebalance_every must be >= 1, got {rebalance_every}")
-    if buy_cost_bps < 0.0 or sell_cost_bps < 0.0:
-        raise ValueError("buy_cost_bps and sell_cost_bps must be >= 0")
-    if min_gate_short_avoidance < 0.0:
-        raise ValueError(f"min_gate_short_avoidance must be >= 0, got {min_gate_short_avoidance}")
+    min_coverage = validate_float(min_coverage, "min_coverage", min_value=0.0, max_inclusive=1.0)
+    max_library_corr = validate_float(max_library_corr, "max_library_corr", min_exclusive=0.0, max_inclusive=1.0)
+    min_icir = validate_float(min_icir, "min_icir", min_value=0.0)
+    min_half_life_days = validate_float(min_half_life_days, "min_half_life_days", min_value=0.0)
+    periods_per_month = validate_int(periods_per_month, "periods_per_month", min_value=1)
+    n_groups = validate_int(n_groups, "n_groups", min_value=2)
+    if rebalance_every is not None:
+        rebalance_every = validate_int(rebalance_every, "rebalance_every", min_value=1)
+    buy_cost_bps = validate_float(buy_cost_bps, "buy_cost_bps", min_value=0.0, max_exclusive=10000.0)
+    sell_cost_bps = validate_float(sell_cost_bps, "sell_cost_bps", min_value=0.0, max_exclusive=10000.0)
+    min_top_active_excess = validate_float(min_top_active_excess, "min_top_active_excess")
+    min_long_short_spread = validate_float(min_long_short_spread, "min_long_short_spread")
+    min_monotonicity = validate_float(min_monotonicity, "min_monotonicity", min_value=-1.0, max_inclusive=1.0)
+    min_gate_short_avoidance = validate_float(min_gate_short_avoidance, "min_gate_short_avoidance", min_value=0.0)
+    if incremental_sharpe_delta is not None:
+        incremental_sharpe_delta = validate_float(incremental_sharpe_delta, "incremental_sharpe_delta")
 
     validate_wide_frame_axes(factor, "factor")
     validate_wide_frame_axes(close, "close")
@@ -854,10 +852,12 @@ def audit_factor_batch(
     ]
     if fdr_method not in ("BH", "BY"):
         raise ValueError(f"fdr_method must be 'BH' or 'BY', got {fdr_method!r}")
-    if fdr_alpha is not None and not (0.0 < fdr_alpha <= 1.0):
-        raise ValueError(f"fdr_alpha must lie in (0, 1], got {fdr_alpha}")
-    if not (0.0 < max_library_corr <= 1.0):
-        raise ValueError(f"max_library_corr must lie in (0, 1], got {max_library_corr}")
+    if fdr_alpha is not None:
+        fdr_alpha = validate_float(fdr_alpha, "fdr_alpha", min_exclusive=0.0, max_inclusive=1.0)
+    max_library_corr = validate_float(max_library_corr, "max_library_corr", min_exclusive=0.0, max_inclusive=1.0)
+    primary_horizon = validate_int(primary_horizon, "primary_horizon", min_value=1)
+    entry_shift = validate_int(entry_shift, "entry_shift", min_value=0)
+    min_cross_section = validate_int(min_cross_section, "min_cross_section", min_value=2)
     if directions is not None:
         for k_dir, v_dir in directions.items():
             if v_dir not in (1, -1):

@@ -10,6 +10,8 @@ from dataclasses import dataclass
 import numpy as np
 import pandas as pd
 
+from factor_evaluation._validate import validate_float, validate_int, validate_unique_axes
+
 
 @dataclass(frozen=True)
 class PureFactorReturnResult:
@@ -68,14 +70,19 @@ def pure_factor_returns(
     where ``f_t`` is the pure factor return orthogonal to all provided style exposures
     (e.g. size, volatility, momentum, sector dummies).
     """
-    if ridge < 0.0 or not np.isfinite(ridge):
-        raise ValueError(f"ridge must be finite and >= 0, got {ridge}")
-    if periods_per_year < 1:
-        raise ValueError(f"periods_per_year must be >= 1, got {periods_per_year}")
-    if min_cross_section < 2:
-        raise ValueError(f"min_cross_section must be >= 2, got {min_cross_section}")
+    ridge = validate_float(ridge, "ridge", min_value=0.0)
+    periods_per_year = validate_int(periods_per_year, "periods_per_year", min_value=1)
+    min_cross_section = validate_int(min_cross_section, "min_cross_section", min_value=2)
+    validate_unique_axes(factor, "factor")
+    validate_unique_axes(forward_returns, "forward_returns")
     style_exposures = style_exposures or {}
     style_names = list(style_exposures.keys())
+    for s_name, s_df in style_exposures.items():
+        validate_unique_axes(s_df, f"style_exposures[{s_name!r}]")
+    if eligible is not None:
+        validate_unique_axes(eligible, "eligible")
+    if weights is not None:
+        validate_unique_axes(weights, "weights")
 
     common_dates = factor.index.intersection(forward_returns.index)
     common_assets = factor.columns.intersection(forward_returns.columns)
@@ -241,14 +248,19 @@ def factor_crowding_metrics(
        basket to the mean individual variance (equivalent to average pairwise
        correlation / dispersion collapse), standardized by its trailing rolling window.
     """
-    if not (0.05 <= top_quantile <= 0.45):
-        raise ValueError("top_quantile must lie in [0.05, 0.45]")
+    top_quantile = validate_float(top_quantile, "top_quantile", min_value=0.05, max_inclusive=0.45)
+    crowding_threshold = validate_float(crowding_threshold, "crowding_threshold")
     if activity is None and returns is None:
         raise ValueError("At least one of activity or returns must be provided")
-    if z_window < 2:
-        raise ValueError(f"z_window must be >= 2, got {z_window}")
-    if min_cross_section < 2:
-        raise ValueError(f"min_cross_section must be >= 2, got {min_cross_section}")
+    z_window = validate_int(z_window, "z_window", min_value=2)
+    min_cross_section = validate_int(min_cross_section, "min_cross_section", min_value=2)
+    validate_unique_axes(factor, "factor")
+    if activity is not None:
+        validate_unique_axes(activity, "activity")
+    if returns is not None:
+        validate_unique_axes(returns, "returns")
+    if eligible is not None:
+        validate_unique_axes(eligible, "eligible")
 
     common_dates = factor.index
     common_assets = factor.columns
@@ -262,6 +274,8 @@ def factor_crowding_metrics(
         common_dates = common_dates.intersection(eligible.index)
         common_assets = common_assets.intersection(eligible.columns)
     common_dates = common_dates.sort_values()
+    if len(common_dates) == 0 or len(common_assets) == 0:
+        raise ValueError("No overlapping dates or assets for factor_crowding_metrics")
 
     f_arr = factor.reindex(index=common_dates, columns=common_assets).to_numpy(dtype=np.float64)
     act_arr = (
@@ -321,7 +335,7 @@ def factor_crowding_metrics(
 
     def _rolling_z(raw: np.ndarray) -> pd.Series:
         s = pd.Series(raw, index=common_dates)
-        min_p = max(20, z_window // 4)
+        min_p = min(z_window, max(20, z_window // 4))
         mu = s.rolling(z_window, min_periods=min_p).mean()
         sd = s.rolling(z_window, min_periods=min_p).std(ddof=1)
         z = (s - mu) / sd.replace(0.0, np.nan)

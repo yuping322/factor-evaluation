@@ -462,3 +462,69 @@ def test_round3_framework_invariants() -> None:
         fe.parameter_plateau_check([0.5, 0.6, 0.7], [0.1, float("inf"), 0.3])
     with pytest.raises(ValueError, match="max_sharpe_cv"):
         fe.parameter_plateau_check([0.5, 0.6], [0.1, 0.2], max_sharpe_cv=-0.1)
+
+
+def test_round5_unified_framework_contract() -> None:
+    """Verify unified _validate contract: NaN/bool parameter rejection, z_window<20, unsorted causality, inf-safe screening."""
+    import pytest
+
+    _, _, close, good_factor, _, elig = _make_persistent_panel(seed=929, n_dates=260, n_assets=30)
+    ret = close.pct_change(fill_method=None).iloc[1:]
+    f_sub = good_factor.iloc[1:]
+    e_sub = elig.iloc[1:]
+
+    # 1. IEEE-754 NaN & bool-as-int parameter bypasses are uniformly rejected across all modules
+    with pytest.raises(ValueError, match="finite"):
+        fe.audit_factor_admission("nan_icir", good_factor, close, eligible=elig, min_icir=float("nan"))
+    with pytest.raises(ValueError, match="finite"):
+        fe.audit_factor_admission("nan_cost", good_factor, close, eligible=elig, buy_cost_bps=float("nan"))
+    with pytest.raises(TypeError, match="integer"):
+        fe.audit_factor_admission("bool_shift", good_factor, close, eligible=elig, entry_shift=True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="finite"):
+        fe.cluster_capped_weights({"a": 0.5, "b": 0.5}, {"a": "c1", "b": "c2"}, max_cluster_weight=float("nan"))
+    with pytest.raises(ValueError, match="finite"):
+        fe.shrunk_ir_weights(
+            pd.DataFrame({"a": [0.02] * 20, "b": [0.01] * 20}, index=close.index[:20]),
+            min_weight=float("nan"),
+            max_weight=0.6,
+        )
+    with pytest.raises(ValueError, match="finite"):
+        fe.deflated_sharpe_ratio(ret.iloc[:, 0], num_trials=10, trial_sharpe_std=float("nan"))
+    with pytest.raises(ValueError, match="> 0.0"):
+        fe.deflated_sharpe_ratio(ret.iloc[:, 0], num_trials=10, trial_sharpe_std=0.0)
+    with pytest.raises(ValueError, match="finite"):
+        fe.factor_crowding_metrics(f_sub, returns=ret, eligible=e_sub, crowding_threshold=float("nan"))
+
+    # 2. factor_crowding_metrics works cleanly for 2 <= z_window < 20 (no min_periods > window crash)
+    crowd_short = fe.factor_crowding_metrics(f_sub.iloc[:40], returns=ret.iloc[:40], eligible=e_sub.iloc[:40], z_window=10)
+    assert len(crowd_short.crowding_score) == 40
+
+    # 3. shrunk_ir_weights sorts unsorted ic_frame chronologically (zero future leak)
+    ic_sorted = pd.DataFrame(
+        {"a": np.linspace(0.01, 0.08, 30), "b": np.linspace(0.05, -0.02, 30)},
+        index=close.index[:30],
+    )
+    ic_rev = ic_sorted.iloc[::-1]
+    w_sorted = fe.shrunk_ir_weights(ic_sorted, max_weight=0.7, min_weight=0.1)
+    w_rev = fe.shrunk_ir_weights(ic_rev, max_weight=0.7, min_weight=0.1)
+    pd.testing.assert_frame_equal(w_sorted, w_rev)
+
+    # 4. pure_factor_returns rejects duplicate dates cleanly
+    f_dup = pd.concat([f_sub, f_sub.iloc[:1]])
+    with pytest.raises(ValueError, match="duplicate"):
+        fe.pure_factor_returns(f_dup, ret, eligible=e_sub)
+
+    # 5. screening.cluster_and_deduplicate strips +/-inf before corr so duplicates still cluster
+    ic_base = pd.Series(np.random.default_rng(77).normal(0.03, 0.02, len(close)), index=close.index)
+    ic_copy = ic_base.copy()
+    ic_copy.iloc[10] = np.inf
+    r1 = fe.evaluate_factor_robustness(ic_base, factor_name="f_orig")
+    r2 = fe.evaluate_factor_robustness(ic_copy, factor_name="f_inf_dup")
+    screened = fe.apply_screening_gates([r1, r2])
+    clustered = fe.cluster_and_deduplicate(
+        pd.DataFrame({"f_orig": ic_base, "f_inf_dup": ic_copy}),
+        screened,
+        corr_threshold=0.70,
+        min_periods=50,
+    )
+    assert int(clustered["cluster_id"].nunique()) == 1

@@ -19,6 +19,7 @@ from factor_evaluation._validate import (
     validate_int,
     validate_method,
     validate_numeric_frame,
+    validate_unique_axes,
     validate_wide_frame_axes,
 )
 from factor_evaluation.results import EvaluationResult
@@ -620,6 +621,7 @@ def capacity_stress(
     """Estimate ADV participation stress and single-trade capital capacity (Section 3.6)."""
     v_cap = validate_float(capital, "capital", min_value=0.0)
     v_lim = validate_float(participation_limit, "participation_limit", min_value=0.0)
+    validate_unique_axes(adv, "adv")
     if v_cap <= 0.0 or v_lim <= 0.0:
         raise ValueError("Parameters 'capital' and 'participation_limit' must be > 0.")
 
