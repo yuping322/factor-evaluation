@@ -10,6 +10,7 @@ import numpy as np
 import pandas as pd
 from quant_core.evaluation import newey_west_tstat
 
+from factor_evaluation._groups import is_constant_1d
 from factor_evaluation._inference import _has_internal_gap
 from factor_evaluation._validate import (
     validate_and_sort_time_series,
@@ -125,8 +126,7 @@ def _safe_nw_contiguous(series_vals: np.ndarray, lags: int) -> tuple[float, floa
         return math.nan, math.nan, "TOO_FEW_DATES"
     if _has_internal_gap(finite_mask):
         return math.nan, math.nan, "IC_GAP"
-    std = float(np.std(arr, ddof=1))
-    if std <= 1e-12:
+    if is_constant_1d(arr):
         return math.nan, math.nan, "ZERO_STD"
     t_val, p_val = newey_west_tstat(pd.Series(arr), maxlags=lags)
     t_val = float(t_val)

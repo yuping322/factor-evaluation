@@ -340,3 +340,10 @@ def validate_and_reindex_eligible(
     if reindexed.isna().any().any():
         raise ValueError(f"Parameter '{name}' must not contain missing values.")
     return reindexed.to_numpy(dtype=bool, copy=True)
+
+
+def descending_score_key(score: float, name: str) -> tuple[int, float, str]:
+    """Deterministic descending sort key: +inf first, finite desc, -inf next, NaN last."""
+    if math.isnan(score):
+        return (1, 0.0, name)
+    return (0, -float(score), name)
