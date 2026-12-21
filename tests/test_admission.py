@@ -528,3 +528,41 @@ def test_round5_unified_framework_contract() -> None:
         min_periods=50,
     )
     assert int(clustered["cluster_id"].nunique()) == 1
+
+
+def test_round6_staggered_and_disjoint_library_gate4() -> None:
+    """Verify Gate 4 pairwise correlation handles disjoint & staggered library histories without crash or truncation."""
+    _, _, close, good_factor, _, elig = _make_persistent_panel(seed=939, n_dates=260, n_assets=30)
+
+    # 1. Disjoint library dates (2015) do not crash Gate 4
+    old_dates = pd.bdate_range("2015-01-01", periods=60)
+    lib_old = pd.DataFrame(
+        np.random.default_rng(1).standard_normal((60, close.shape[1])),
+        index=old_dates,
+        columns=close.columns,
+    )
+    res_disjoint = fe.audit_factor_admission(
+        "cand_disjoint", good_factor, close, eligible=elig, existing_library={"old": lib_old}, direction=1
+    )
+    assert res_disjoint.route == "MAIN_POOL"
+    assert res_disjoint.max_library_corr == 0.0
+
+    # 2. Staggered library where lib1 (first half) and lib2 (second half) are mutually disjoint
+    #    still catches high correlation with lib2 without crashing or truncating!
+    mid = len(close) // 2
+    lib1 = pd.DataFrame(
+        np.random.default_rng(2).standard_normal((mid, close.shape[1])),
+        index=close.index[:mid],
+        columns=close.columns,
+    )
+    lib2 = good_factor.iloc[mid:].copy()
+    res_staggered = fe.audit_factor_admission(
+        "cand_staggered",
+        good_factor,
+        close,
+        eligible=elig,
+        existing_library={"lib1": lib1, "lib2": lib2},
+        direction=1,
+    )
+    assert res_staggered.route == "REJECT"
+    assert res_staggered.max_library_corr > 0.99

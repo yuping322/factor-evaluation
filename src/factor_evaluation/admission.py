@@ -13,7 +13,6 @@ import numpy as np
 import pandas as pd
 
 from factor_evaluation._validate import validate_float, validate_int, validate_wide_frame_axes
-from factor_evaluation.orthogonality import factor_correlation_matrix
 from factor_evaluation.performance import summarize_portfolios
 from factor_evaluation.portfolios import factor_portfolios
 from factor_evaluation.research import adjust_pvalues, discrete_half_life, signal_quality
@@ -225,6 +224,36 @@ def _daily_rank_ic(
         method="rank",
     )
     return pd.Series(corrs, index=factor.index[keep_rows], dtype=np.float64).dropna()
+
+
+def _max_pairwise_spearman_corr(
+    candidate: pd.DataFrame,
+    library: dict[str, pd.DataFrame],
+    eligible: pd.DataFrame,
+    *,
+    min_cross_section: int = 10,
+) -> float:
+    """Compute max abs time-averaged cross-sectional Spearman corr against each library factor.
+
+    Evaluates each ``(candidate, lib_factor)`` pair over its own full overlapping
+    ``(dates, assets)`` intersection so staggered or disjoint library histories neither
+    crash nor silently truncate overlap against longer-lived factors.
+    """
+    max_corr = 0.0
+    for lib_df in library.values():
+        c_dates = candidate.index.intersection(lib_df.index).intersection(eligible.index).sort_values()
+        c_assets = candidate.columns.intersection(lib_df.columns).intersection(eligible.columns)
+        if len(c_dates) == 0 or len(c_assets) == 0:
+            continue
+        f_sub = candidate.reindex(index=c_dates, columns=c_assets)
+        l_sub = lib_df.reindex(index=c_dates, columns=c_assets)
+        e_sub = eligible.reindex(index=c_dates, columns=c_assets, fill_value=False).astype(bool)
+        daily_corr = _daily_rank_ic(f_sub, l_sub, e_sub, min_cross_section=min_cross_section)
+        if len(daily_corr) > 0:
+            mean_abs = abs(float(daily_corr.mean()))
+            if math.isfinite(mean_abs) and mean_abs > max_corr:
+                max_corr = mean_abs
+    return max_corr
 
 
 def _phase_averaged_non_overlapping_stats(
@@ -646,16 +675,12 @@ def audit_factor_admission(
         else {}
     )
     if other_lib:
-        combined = dict(other_lib)
-        combined[factor_name] = f_al
-        c_res = factor_correlation_matrix(
-            combined,
-            eligible=e_al,
-            method="spearman",
-            corr_threshold=max_library_corr,
+        max_corr = _max_pairwise_spearman_corr(
+            f_al,
+            other_lib,
+            e_al,
             min_cross_section=min_cross_section,
         )
-        max_corr = float(c_res.max_abs_correlation.get(factor_name, 0.0))
 
     inc_ok = True if incremental_sharpe_delta is None else (incremental_sharpe_delta >= 0.0)
     g4_pass = bool(max_corr < max_library_corr and inc_ok)
@@ -956,16 +981,12 @@ def audit_factor_batch(
         )
         if peer_lib:
             peer_route = res.route
-            peer_check_dict = dict(peer_lib)
-            peer_check_dict[name] = candidates[name]
-            p_corr_res = factor_correlation_matrix(
-                peer_check_dict,
-                eligible=eligible,
-                method="spearman",
-                corr_threshold=max_library_corr,
+            peer_max_corr = _max_pairwise_spearman_corr(
+                candidates[name],
+                peer_lib,
+                eligible,
                 min_cross_section=min_cross_section,
             )
-            peer_max_corr = float(p_corr_res.max_abs_correlation.get(name, 0.0))
             if peer_max_corr >= max_library_corr:
                 new_gates = list(res.gates)
                 new_gates[3] = AdmissionGateCheck(

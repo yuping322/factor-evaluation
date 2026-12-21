@@ -6,13 +6,10 @@ All cross-sectional operations operate strictly date-by-date (zero lookahead).
 
 from __future__ import annotations
 
-import math
 from dataclasses import dataclass
 
 import numpy as np
 import pandas as pd
-
-from factor_evaluation._validate import validate_float, validate_int, validate_unique_axes
 
 
 @dataclass(frozen=True)
@@ -66,11 +63,6 @@ def _align_factor_dict(
     if not factors:
         raise ValueError("factors dictionary must be non-empty")
 
-    for name, df in factors.items():
-        validate_unique_axes(df, f"factors[{name!r}]")
-    if eligible is not None:
-        validate_unique_axes(eligible, "eligible")
-
     names = list(factors.keys())
     common_dates = factors[names[0]].index
     common_assets = factors[names[0]].columns
@@ -96,8 +88,8 @@ def _align_factor_dict(
 
     if eligible is not None:
         elig_arr = (
-            eligible.reindex(index=common_dates, columns=common_assets, fill_value=False)
-            .astype(bool)
+            eligible.reindex(index=common_dates, columns=common_assets)
+            .fillna(False)
             .to_numpy(dtype=bool, copy=False)
         )
     else:
@@ -158,8 +150,8 @@ def factor_correlation_matrix(
     """
     if method not in ("spearman", "pearson"):
         raise ValueError(f"method must be 'spearman' or 'pearson', got {method!r}")
-    corr_threshold = validate_float(corr_threshold, "corr_threshold", min_exclusive=0.0, max_inclusive=1.0)
-    min_cross_section = validate_int(min_cross_section, "min_cross_section", min_value=2)
+    if not (0.0 < corr_threshold <= 1.0):
+        raise ValueError("corr_threshold must lie in (0, 1]")
 
     names, common_dates, _, arrays, elig_arr = _align_factor_dict(factors, eligible)
     k = len(names)
@@ -412,10 +404,7 @@ def cluster_deduplicate(
     names = list(factors.keys())
 
     if scores is not None:
-        def _score_key(n: str) -> tuple[float, str]:
-            val = float(scores.get(n, 0.0))
-            return (-val if np.isfinite(val) else float('inf'), n)
-        priority = sorted(names, key=_score_key)
+        priority = sorted(names, key=lambda n: (-float(scores.get(n, 0.0)), n))
     else:
         priority = list(names)
 
@@ -460,18 +449,14 @@ def cluster_capped_weights(
     """
     if not factor_weights:
         raise ValueError("factor_weights must be non-empty")
-    max_cluster_weight = validate_float(max_cluster_weight, "max_cluster_weight", min_exclusive=0.0, max_inclusive=1.0)
+    if max_cluster_weight <= 0.0 or max_cluster_weight > 1.0:
+        raise ValueError("max_cluster_weight must lie in (0, 1]")
 
     missing = [f for f in factor_weights if f not in cluster_map]
     if missing:
         raise ValueError(f"Factors missing from cluster_map: {missing}")
 
-    raw: dict[str, float] = {}
-    for k, v in factor_weights.items():
-        fv = float(v)
-        if not math.isfinite(fv) or fv < 0.0:
-            raise ValueError(f"factor_weights[{k!r}] must be finite and non-negative, got {v!r}")
-        raw[k] = fv
+    raw = {k: max(0.0, float(v)) for k, v in factor_weights.items()}
     total = sum(raw.values())
     if total <= 1e-12:
         n = len(raw)

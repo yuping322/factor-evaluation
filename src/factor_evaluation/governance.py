@@ -14,8 +14,6 @@ from dataclasses import dataclass
 import numpy as np
 import pandas as pd
 
-from factor_evaluation._validate import validate_float, validate_int, validate_unique_axes
-
 
 @dataclass(frozen=True)
 class PlaceboTestResult:
@@ -84,27 +82,24 @@ def shrunk_ir_weights(
     """
     if not isinstance(ic_frame, pd.DataFrame) or ic_frame.empty:
         raise ValueError("ic_frame must be a non-empty DataFrame")
-    validate_unique_axes(ic_frame, "ic_frame")
-    lag = validate_int(lag, "lag", min_value=0)
     if lag < 1:
         raise ValueError(f"lag must be >= 1 to guarantee causality, got {lag}")
-    expanding_weight = validate_float(expanding_weight, "expanding_weight", min_value=0.0, max_inclusive=1.0)
-    ema_alpha = validate_float(ema_alpha, "ema_alpha", min_exclusive=0.0, max_inclusive=1.0)
-    rolling_window = validate_int(rolling_window, "rolling_window", min_value=2)
-    min_periods = validate_int(min_periods, "min_periods", min_value=2)
+    if not (0.0 <= expanding_weight <= 1.0):
+        raise ValueError(f"expanding_weight must be in [0, 1], got {expanding_weight}")
+    if not (0.0 < ema_alpha <= 1.0):
+        raise ValueError(f"ema_alpha must be in (0, 1], got {ema_alpha}")
+    if rolling_window < 2 or min_periods < 2:
+        raise ValueError("rolling_window and min_periods must be >= 2")
 
     n_cols = ic_frame.shape[1]
-    min_weight = validate_float(min_weight, "min_weight", min_value=0.0, max_inclusive=1.0)
-    max_weight = validate_float(max_weight, "max_weight", min_exclusive=0.0, max_inclusive=1.0)
-    if min_weight > max_weight:
-        raise ValueError("Invalid min_weight / max_weight bounds: min_weight > max_weight")
+    if min_weight < 0.0 or max_weight <= 0.0 or min_weight > max_weight:
+        raise ValueError("Invalid min_weight / max_weight bounds")
     if min_weight * n_cols > 1.0 + 1e-9:
         raise ValueError(f"min_weight ({min_weight}) * n_cols ({n_cols}) exceeds 1.0")
     if max_weight * n_cols < 1.0 - 1e-9:
         raise ValueError(f"max_weight ({max_weight}) * n_cols ({n_cols}) is below 1.0")
 
-    ic_sorted = ic_frame.sort_index()
-    vals = ic_sorted.to_numpy(dtype=np.float64, copy=False)
+    vals = ic_frame.to_numpy(dtype=np.float64, copy=False)
     n_rows = vals.shape[0]
     w_out = np.empty((n_rows, n_cols), dtype=np.float64)
     prev_w = np.full(n_cols, 1.0 / float(n_cols), dtype=np.float64)
@@ -156,7 +151,7 @@ def shrunk_ir_weights(
         w_out[t] = cur_w
         prev_w = cur_w
 
-    return pd.DataFrame(w_out, index=ic_sorted.index, columns=ic_sorted.columns)
+    return pd.DataFrame(w_out, index=ic_frame.index, columns=ic_frame.columns)
 
 
 def _annualized_cagr_sharpe(r: np.ndarray, periods_per_year: int) -> tuple[float, float]:
@@ -184,14 +179,12 @@ def placebo_test(
     seed: int = 42,
 ) -> PlaceboTestResult:
     """Deterministic random-selection placebo test against the exact same universe."""
-    n_trials = validate_int(n_trials, "n_trials", min_value=10)
-    n_holdings = validate_int(n_holdings, "n_holdings", min_value=1)
-    periods_per_year = validate_int(periods_per_year, "periods_per_year", min_value=1)
-    cost_per_rebalance = validate_float(cost_per_rebalance, "cost_per_rebalance", min_value=0.0)
-    validate_unique_axes(asset_returns, "asset_returns")
-    validate_unique_axes(eligible_mask, "eligible_mask")
+    if n_trials < 10:
+        raise ValueError("n_trials must be >= 10")
+    if n_holdings < 1:
+        raise ValueError("n_holdings must be >= 1")
 
-    obs_clean = observed_returns.sort_index().replace([np.inf, -np.inf], np.nan).dropna()
+    obs_clean = observed_returns.replace([np.inf, -np.inf], np.nan).dropna()
     if len(obs_clean) < 2:
         raise ValueError("observed_returns must contain at least 2 finite observations")
     dates = obs_clean.index
@@ -204,8 +197,8 @@ def placebo_test(
         .fillna(0.0)
         .to_numpy(dtype=np.float64, copy=False)
     )
-    rebal = pd.DatetimeIndex(sorted(d for d in rebalance_dates if d <= dates[-1]))
-    elig_rebal = eligible_mask.reindex(index=rebal, columns=asset_returns.columns, fill_value=False).astype(bool).to_numpy(dtype=bool)
+    rebal = pd.DatetimeIndex([d for d in rebalance_dates if d <= dates[-1]])
+    elig_rebal = eligible_mask.reindex(index=rebal, columns=asset_returns.columns).fillna(False).to_numpy(dtype=bool)
 
     slices: list[tuple[np.ndarray, np.ndarray]] = []
     for i, dt in enumerate(rebal):
@@ -254,9 +247,10 @@ def block_bootstrap_stress(
     seed: int = 42,
 ) -> BootstrapStressResult:
     """Deterministic moving-block bootstrap stress test preserving serial correlation."""
-    block_length = validate_int(block_length, "block_length", min_value=1)
-    n_paths = validate_int(n_paths, "n_paths", min_value=50)
-    periods_per_year = validate_int(periods_per_year, "periods_per_year", min_value=1)
+    if block_length < 1:
+        raise ValueError("block_length must be >= 1")
+    if n_paths < 50:
+        raise ValueError("n_paths must be >= 50")
 
     raw = returns.to_numpy(dtype=np.float64, copy=False)
     arr = raw[np.isfinite(raw)]
@@ -304,16 +298,10 @@ def parameter_plateau_check(
     min_sharpe_floor: float = 0.30,
 ) -> ParameterPlateauResult:
     """Verify performance stability across +/-30% parameter perturbations."""
-    if not math.isfinite(max_sharpe_cv) or max_sharpe_cv < 0.0:
-        raise ValueError(f"max_sharpe_cv must be finite and >= 0, got {max_sharpe_cv!r}")
-    if not math.isfinite(min_sharpe_floor):
-        raise ValueError(f"min_sharpe_floor must be finite, got {min_sharpe_floor!r}")
     sh = np.asarray(variant_sharpes, dtype=np.float64)
     cg = np.asarray(variant_cagrs, dtype=np.float64)
     if sh.size == 0 or sh.size != cg.size:
         raise ValueError("variant_sharpes and variant_cagrs must be non-empty and same length")
-    if not (np.all(np.isfinite(sh)) and np.all(np.isfinite(cg))):
-        raise ValueError("variant_sharpes and variant_cagrs must contain only finite values")
 
     sh_med = float(np.median(sh))
     sh_mean = float(np.mean(sh))
@@ -432,11 +420,8 @@ def deflated_sharpe_ratio(
     Adjusts the observed Sharpe ratio for non-normality (skewness and kurtosis) and
     selection bias from trying ``num_trials`` independent strategy/factor variants.
     """
-    num_trials = validate_int(num_trials, "num_trials", min_value=1)
-    periods_per_year = validate_int(periods_per_year, "periods_per_year", min_value=1)
-    min_dsr = validate_float(min_dsr, "min_dsr", min_value=0.0, max_inclusive=1.0)
-    if trial_sharpe_std is not None:
-        trial_sharpe_std = validate_float(trial_sharpe_std, "trial_sharpe_std", min_exclusive=0.0)
+    if num_trials < 1:
+        raise ValueError("num_trials must be >= 1")
     arr = np.asarray(returns, dtype=np.float64)
     arr = arr[np.isfinite(arr)]
     n = int(arr.size)
@@ -508,13 +493,9 @@ def probability_of_backtest_overfitting(
     ``C(S, S/2)`` deterministic IS/OOS splits; PBO is the fraction of splits where
     the in-sample optimal strategy ranks below the OOS median.
     """
-    n_partitions = validate_int(n_partitions, "n_partitions", min_value=4)
-    if n_partitions % 2 != 0:
+    if n_partitions < 4 or n_partitions % 2 != 0:
         raise ValueError("n_partitions must be an even integer >= 4")
-    periods_per_year = validate_int(periods_per_year, "periods_per_year", min_value=1)
-    max_pbo = validate_float(max_pbo, "max_pbo", min_value=0.0, max_inclusive=1.0)
-    validate_unique_axes(strategy_returns, "strategy_returns")
-    clean = strategy_returns.sort_index().replace([np.inf, -np.inf], np.nan).dropna(how="any")
+    clean = strategy_returns.replace([np.inf, -np.inf], np.nan).dropna(how="any")
     t_len, m = clean.shape
     if m < 2:
         raise ValueError("strategy_returns must have at least 2 strategy columns")
