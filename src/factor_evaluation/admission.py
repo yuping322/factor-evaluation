@@ -497,6 +497,18 @@ def audit_factor_admission(
     c_al = close.reindex(index=common_dates, columns=common_assets)
     e_al = eligible.reindex(index=common_dates, columns=common_assets).fillna(False).astype(bool)
 
+    # Trim leading rolling-warmup dates before the factor's first valid cross-section
+    # so natural warmup NaNs (e.g. 60d/120d rolling factors) neither distort Gate 1
+    # coverage nor force Gate 6 portfolios to sit in cash during warmup.
+    valid_per_day = (e_al & f_al.notna()).sum(axis=1)
+    first_valid_mask = valid_per_day >= min_cross_section
+    if bool(first_valid_mask.any()):
+        first_valid_pos = int(np.flatnonzero(first_valid_mask.to_numpy())[0])
+        if first_valid_pos > 0:
+            f_al = f_al.iloc[first_valid_pos:]
+            c_al = c_al.iloc[first_valid_pos:]
+            e_al = e_al.iloc[first_valid_pos:]
+
     # Gate 1: Coverage
     sq = signal_quality(f_al, eligible=e_al)
     mean_cov = float(sq["coverage"].mean()) if "coverage" in sq.columns and len(sq) > 0 else 0.0
@@ -840,6 +852,7 @@ def audit_factor_batch(
     #    and deduplicating GATE_ONLY against already-admitted GATE_ONLY factors
     active_library: dict[str, pd.DataFrame] = dict(existing_library) if existing_library else {}
     active_gate_library: dict[str, pd.DataFrame] = {}
+    active_overlay_library: dict[str, pd.DataFrame] = {}
     results: dict[str, FactorAdmissionResult] = {}
     main_pool: list[str] = []
     gate_only: list[str] = []
@@ -863,28 +876,36 @@ def audit_factor_batch(
             **audit_kwargs,
         )
 
-        # Deduplicate GATE_ONLY against previously admitted GATE_ONLY factors
-        if res.route == "GATE_ONLY" and active_gate_library:
-            gate_check_dict = dict(active_gate_library)
-            gate_check_dict[name] = candidates[name]
-            g_corr_res = factor_correlation_matrix(
-                gate_check_dict,
+        # Deduplicate GATE_ONLY and ENTRY_OVERLAY against previously admitted peers
+        peer_lib = (
+            active_gate_library
+            if res.route == "GATE_ONLY"
+            else active_overlay_library
+            if res.route == "ENTRY_OVERLAY"
+            else None
+        )
+        if peer_lib:
+            peer_route = res.route
+            peer_check_dict = dict(peer_lib)
+            peer_check_dict[name] = candidates[name]
+            p_corr_res = factor_correlation_matrix(
+                peer_check_dict,
                 eligible=eligible,
                 method="spearman",
                 corr_threshold=max_library_corr,
                 min_cross_section=min_cross_section,
             )
-            gate_max_corr = float(g_corr_res.max_abs_correlation.get(name, 0.0))
-            if gate_max_corr >= max_library_corr:
+            peer_max_corr = float(p_corr_res.max_abs_correlation.get(name, 0.0))
+            if peer_max_corr >= max_library_corr:
                 new_gates = list(res.gates)
                 new_gates[3] = AdmissionGateCheck(
                     name="gate4_low_corr_incremental",
                     passed=False,
-                    metric_value=max(res.max_library_corr, gate_max_corr),
+                    metric_value=max(res.max_library_corr, peer_max_corr),
                     threshold=max_library_corr,
                     detail=(
-                        f"max_gate_lib_corr={gate_max_corr:.3f} (>={max_library_corr:.2f}, "
-                        "duplicate of admitted GATE_ONLY)"
+                        f"max_peer_lib_corr={peer_max_corr:.3f} (>={max_library_corr:.2f}, "
+                        f"duplicate of admitted {peer_route})"
                     ),
                 )
                 res = FactorAdmissionResult(
@@ -896,7 +917,7 @@ def audit_factor_batch(
                     first_half_ic=res.first_half_ic,
                     second_half_ic=res.second_half_ic,
                     half_life_days=res.half_life_days,
-                    max_library_corr=max(res.max_library_corr, gate_max_corr),
+                    max_library_corr=max(res.max_library_corr, peer_max_corr),
                     lifecycle_state=res.lifecycle_state,
                     effective_direction=res.effective_direction,
                     top_group_cagr=res.top_group_cagr,
@@ -950,6 +971,7 @@ def audit_factor_batch(
             active_gate_library[name] = candidates[name]
         elif res.route == "ENTRY_OVERLAY":
             entry_overlay.append(name)
+            active_overlay_library[name] = candidates[name]
         else:
             rejected.append(name)
 

@@ -293,3 +293,39 @@ def test_audit_factor_batch_greedy_dedup_gate_only_and_fdr() -> None:
     empty_batch = fe.audit_factor_batch({}, close, eligible=elig)
     assert empty_batch.main_pool == ()
     assert empty_batch.summary.empty
+
+
+def test_leading_warmup_nan_rows_trimmed_cleanly() -> None:
+    """Natural leading rolling-warmup NaNs must not trigger false Gate 1/Gate 6 failure."""
+    _, _, close, good_factor, _, elig = _make_persistent_panel(seed=707, n_dates=360, n_assets=40)
+    warmed = good_factor.copy()
+    # Simulate a 120-day rolling warmup (first 120 rows all NaN)
+    warmed.iloc[:120, :] = np.nan
+
+    res = fe.audit_factor_admission(
+        "rolling_120d_alpha",
+        warmed,
+        close,
+        eligible=elig,
+        direction=1,
+        min_coverage=0.90,
+        min_icir=0.45,
+    )
+    assert res.gates[0].passed is True
+    assert res.gates[0].metric_value >= 0.99
+    assert res.route == "MAIN_POOL"
+    assert res.admitted is True
+
+    # Genuine mid-sample missingness (50% missing after warmup) must still fail Gate 1
+    sparse = warmed.copy()
+    sparse.iloc[120:, :20] = np.nan
+    res_sparse = fe.audit_factor_admission(
+        "sparse_after_warmup",
+        sparse,
+        close,
+        eligible=elig,
+        direction=1,
+        min_coverage=0.70,
+    )
+    assert res_sparse.gates[0].passed is False
+    assert res_sparse.route == "REJECT"
