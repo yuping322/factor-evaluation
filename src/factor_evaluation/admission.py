@@ -5,6 +5,7 @@ Pure NumPy/Pandas implementation with zero SciPy dependencies and 100% determini
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -14,7 +15,7 @@ import pandas as pd
 from factor_evaluation.orthogonality import factor_correlation_matrix
 from factor_evaluation.performance import summarize_portfolios
 from factor_evaluation.portfolios import factor_portfolios
-from factor_evaluation.research import discrete_half_life, signal_quality
+from factor_evaluation.research import adjust_pvalues, discrete_half_life, signal_quality
 
 FactorLifecycleState = Literal["ACTIVE", "WATCHLIST", "DORMANT", "RETIRED"]
 FactorRouteDecision = Literal["MAIN_POOL", "GATE_ONLY", "ENTRY_OVERLAY", "REJECT"]
@@ -65,6 +66,8 @@ class FactorAdmissionResult:
     long_short_spread: float = float("nan")
     quantile_monotonicity: float = float("nan")
     group_cagrs: tuple[float, ...] = ()
+    non_overlapping_tstat: float = float("nan")
+    non_overlapping_pvalue: float = float("nan")
 
 
 @dataclass(frozen=True)
@@ -87,8 +90,19 @@ def evaluate_factor_lifecycle(
     min_ic: float = 0.0,
     min_ir: float = 0.25,
     periods_per_month: int = 21,
+    horizon: int = 1,
 ) -> LifecycleStatusResult:
     """Evaluate a factor's causal rolling OOS lifecycle state.
+
+    Parameters
+    ----------
+    ic_series : pd.Series
+        Daily (or periodic) IC series oriented in the factor's active direction.
+    horizon : int, default 1
+        Forward-return horizon (in observation steps) of ``ic_series``. When
+        ``ic_series`` contains overlapping ``horizon``-step forward-return ICs,
+        annualization scales by ``sqrt(12 * periods_per_month / horizon)`` so
+        overlapping observations do not inflate IR by ``sqrt(horizon)``.
 
     Rules (evaluated strictly on past observations up to each date):
     - ``ACTIVE``: trailing ``watchlist_months`` window has mean IC > ``min_ic`` and
@@ -104,6 +118,8 @@ def evaluate_factor_lifecycle(
         raise ValueError("Require 1 <= watchlist_months < retire_months")
     if periods_per_month < 1:
         raise ValueError("periods_per_month must be >= 1")
+    if horizon < 1:
+        raise ValueError("horizon must be >= 1")
 
     clean = ic_series.dropna().astype(np.float64)
     if len(clean) == 0:
@@ -120,7 +136,7 @@ def evaluate_factor_lifecycle(
 
     w12 = watchlist_months * periods_per_month
     w24 = retire_months * periods_per_month
-    ann_scale = np.sqrt(12.0 * periods_per_month)
+    ann_scale = np.sqrt(12.0 * float(periods_per_month) / float(horizon))
 
     roll12_mean = clean.rolling(w12, min_periods=max(5, periods_per_month)).mean()
     roll12_std = clean.rolling(w12, min_periods=max(5, periods_per_month)).std(ddof=1)
@@ -183,10 +199,71 @@ def _daily_rank_ic(
     factor: pd.DataFrame,
     fwd_ret: pd.DataFrame,
     eligible: pd.DataFrame,
+    *,
+    min_cross_section: int = 10,
 ) -> pd.Series:
-    f_masked = factor.where(eligible)
-    r_masked = fwd_ret.where(eligible)
+    """Compute daily Spearman Rank IC strictly on the jointly valid cross-section."""
+    joint_mask = eligible & factor.notna() & fwd_ret.notna()
+    valid_counts = joint_mask.sum(axis=1)
+    keep_rows = valid_counts >= min_cross_section
+    if not bool(keep_rows.any()):
+        return pd.Series(dtype=np.float64)
+
+    f_masked = factor.loc[keep_rows].where(joint_mask.loc[keep_rows])
+    r_masked = fwd_ret.loc[keep_rows].where(joint_mask.loc[keep_rows])
     return f_masked.rank(axis=1).corrwith(r_masked.rank(axis=1), axis=1).dropna()
+
+
+def _phase_averaged_non_overlapping_stats(
+    daily_ic: pd.Series,
+    horizon: int,
+) -> tuple[float, float, float, float, float]:
+    """Compute start-date-invariant non-overlapping stats across all ``horizon`` phases.
+
+    Returns ``(median_icir, median_h1_ic, median_h2_ic, median_tstat, two_sided_pvalue)``.
+    Each phase ``p in 0..horizon-1`` is a strictly non-overlapping trajectory
+    ``daily_ic.iloc[p::horizon]``; taking the median across all valid phases
+    eliminates calendar start-date luck without introducing overlapping-sample bias.
+    """
+    n_total = len(daily_ic)
+    if n_total < 4 * horizon and n_total < 4:
+        return 0.0, 0.0, 0.0, 0.0, 1.0
+
+    ann_factor = math.sqrt(252.0 / float(horizon))
+    icirs: list[float] = []
+    h1s: list[float] = []
+    h2s: list[float] = []
+    tstats: list[float] = []
+
+    n_phases = min(horizon, n_total)
+    for phase in range(n_phases):
+        sub = daily_ic.iloc[phase::horizon]
+        m = len(sub)
+        if m < 4:
+            continue
+        mu = float(sub.mean())
+        sd = float(sub.std(ddof=1))
+        if sd > 1e-12:
+            icir_p = (mu / sd) * ann_factor
+            t_p = (mu / sd) * math.sqrt(float(m))
+        else:
+            icir_p = 0.0
+            t_p = 0.0
+        mid = m // 2
+        icirs.append(icir_p)
+        h1s.append(float(sub.iloc[:mid].mean()))
+        h2s.append(float(sub.iloc[mid:].mean()))
+        tstats.append(t_p)
+
+    if not icirs:
+        return 0.0, 0.0, 0.0, 0.0, 1.0
+
+    med_icir = float(np.median(icirs))
+    med_h1 = float(np.median(h1s))
+    med_h2 = float(np.median(h2s))
+    med_t = float(np.median(tstats))
+    p_val = float(math.erfc(abs(med_t) / math.sqrt(2.0)))
+    return med_icir, med_h1, med_h2, med_t, p_val
 
 
 def _spearman_monotonicity(values: np.ndarray) -> float:
@@ -204,11 +281,61 @@ def _spearman_monotonicity(values: np.ndarray) -> float:
     return float(np.sum(dx * dy) / denom)
 
 
+def _compute_robust_half_life(
+    delayed_ics: dict[int, float],
+    *,
+    direction: Literal[1, -1],
+) -> float:
+    """Compute half-life in ``direction``, handling delayed-onset slow signals safely.
+
+    If ``lag=1`` has positive oriented IC, delegates directly to ``discrete_half_life``.
+    If ``lag=1`` is noisy (``<= 0``) while later lags are positive (typical for slow
+    20d price-volume / fundamental factors), measures decay from the peak positive lag
+    instead of falsely collapsing half-life to ``0.0``.
+    """
+    lags = sorted(delayed_ics.keys())
+    if not lags:
+        return 0.0
+
+    hl_res = discrete_half_life(
+        delayed_ics,
+        direction=direction,
+        allow_interpolation=True,
+    )
+    if hl_res.half_life is not None and np.isfinite(hl_res.half_life):
+        return float(hl_res.half_life)
+    if hl_res.reason == "NOT_REACHED":
+        return float(max(lags))
+
+    if hl_res.reason == "NO_POSITIVE_START":
+        adj = [float(direction) * float(delayed_ics[lag]) for lag in lags]
+        finite_pairs = [(lag, val) for lag, val in zip(lags, adj, strict=True) if np.isfinite(val)]
+        if not finite_pairs:
+            return 0.0
+        peak_idx = int(np.argmax([val for _, val in finite_pairs]))
+        peak_lag, peak_val = finite_pairs[peak_idx]
+        if peak_val <= 0.0:
+            return 0.0
+        threshold = 0.5 * peak_val
+        prev_lag, prev_val = peak_lag, peak_val
+        for lag, val in finite_pairs[peak_idx + 1 :]:
+            if val <= threshold:
+                if lag - prev_lag > 1 and prev_val > val:
+                    frac = (prev_val - threshold) / (prev_val - val)
+                    return float(prev_lag + frac * (lag - prev_lag))
+                return float(lag)
+            prev_lag, prev_val = lag, val
+        return float(max(lags))
+
+    return 0.0
+
+
 def _evaluate_long_only_gate(
     factor_oriented: pd.DataFrame,
     close: pd.DataFrame,
     eligible: pd.DataFrame,
     *,
+    entry_shift: int,
     primary_horizon: int,
     rebalance_every: int,
     n_groups: int,
@@ -218,19 +345,25 @@ def _evaluate_long_only_gate(
 ) -> tuple[float, float, float, float, float, tuple[float, ...]]:
     """Run canonical net-of-cost quantile portfolios and extract long-only diagnostics.
 
+    Uses ``close.ffill()`` strictly for held-position daily mark-to-market returns
+    (0% during suspensions, full jump on resumption) so a single suspended stock
+    does not terminate an entire quintile portfolio via ``MISSING_HELD_RETURN``,
+    while leaving ``eligible`` completely untouched on rebalance days.
+
     Returns ``(top_cagr, top_active_excess, bottom_active_excess, ls_spread,
     monotonicity, group_cagrs)``.
     """
-    asset_returns = close.pct_change(fill_method=None)
-    # Drop the leading all-NaN return row so factor_portfolios sees clean aligned returns
+    close_mtm = close.ffill()
+    asset_returns = close_mtm.pct_change(fill_method=None)
     valid_dates = asset_returns.index[1:]
-    if len(valid_dates) < max(20, primary_horizon + 2):
+    if len(valid_dates) < max(20, primary_horizon + entry_shift + 2):
         nan = float("nan")
         return nan, nan, nan, nan, nan, ()
 
     f_sub = factor_oriented.reindex(index=valid_dates)
     r_sub = asset_returns.reindex(index=valid_dates)
-    e_sub = eligible.reindex(index=valid_dates).fillna(False).astype(bool)
+    # Never allow a stock with NaN return on day t (pre-IPO) to be selected
+    e_sub = eligible.reindex(index=valid_dates).fillna(False).astype(bool) & r_sub.notna()
     bench = r_sub.where(e_sub).mean(axis=1).fillna(0.0)
     decision_dates = pd.DatetimeIndex(valid_dates[::rebalance_every])
     if len(decision_dates) < 2:
@@ -242,7 +375,7 @@ def _evaluate_long_only_gate(
         asset_returns=r_sub,
         eligible=e_sub,
         decision_dates=decision_dates,
-        entry_shift=1,
+        entry_shift=entry_shift,
         groups=n_groups,
         min_members=max(2, n_groups),
         direction="high",
@@ -262,7 +395,6 @@ def _evaluate_long_only_gate(
         nan = float("nan")
         return nan, nan, nan, nan, nan, tuple(float(x) for x in cagrs)
 
-    # Annualize benchmark total return over the exact same portfolio holding period
     n_obs = int(summary["n_periods"].iloc[-1])
     bench_tot = float(summary["benchmark_total_return"].iloc[-1])
     if n_obs > 0 and np.isfinite(bench_tot) and (1.0 + bench_tot) > 0.0:
@@ -295,7 +427,9 @@ def audit_factor_admission(
     existing_library: dict[str, pd.DataFrame] | None = None,
     horizons: tuple[int, ...] = (5, 10, 20),
     primary_horizon: int = 20,
+    entry_shift: int = 1,
     min_coverage: float = 0.70,
+    min_cross_section: int = 10,
     min_icir: float = 0.45,
     min_half_life_days: float = 5.0,
     max_library_corr: float = 0.75,
@@ -314,30 +448,46 @@ def audit_factor_admission(
 ) -> FactorAdmissionResult:
     """Run the unified 6-gate hard admission funnel for a candidate factor.
 
+    All gates are strictly aligned to the same ``entry_shift`` (default ``1``:
+    signal at close ``t`` enters at ``t + entry_shift`` and earns returns starting
+    after ``t + entry_shift``) so IC gates and net-of-cost portfolio gates share
+    identical tradable timing.
+
     Gates
     -----
     1. **Coverage & PIT Eligibility**: mean cross-sectional coverage >= ``min_coverage``.
-    2. **Non-Overlapping OOS Predictive Power & Half-Split Consistency**:
-       non-overlapping ``primary_horizon``-day Rank ICIR >= ``min_icir`` (strictly
-       enforcing ``direction`` when explicitly provided) AND first-half / second-half
-       mean IC share the same sign matching ``effective_direction``.
+    2. **All-Phase Non-Overlapping Predictive Power & Half-Split Consistency**:
+       median non-overlapping ``primary_horizon``-day Rank ICIR across all
+       ``primary_horizon`` calendar phases >= ``min_icir`` (strictly enforcing
+       ``direction`` when explicitly provided) AND first-half / second-half mean IC
+       share the same sign matching ``effective_direction``.
     3. **Decay & Half-Life Routing**: evaluates delayed 1-day IC decay across lags
-       ``(1, 5, 10, 20)`` via ``discrete_half_life``; factors with half-life <
-       ``min_half_life_days`` cannot enter ``MAIN_POOL`` (routed to ``ENTRY_OVERLAY``
-       if short-horizon non-overlapping ICIR >= ``min_icir``, else ``REJECT``).
+       ``(1, *horizons, primary_horizon)`` in ``effective_direction``; factors with
+       half-life < ``min_half_life_days`` cannot enter ``MAIN_POOL`` (routed to
+       ``ENTRY_OVERLAY`` only if short-horizon all-phase non-overlapping ICIR >=
+       ``min_icir`` AND short-horizon half-split sign is consistent, else ``REJECT``).
     4. **Low-Correlation & Incremental Value**: max abs cross-sectional correlation
        against ``existing_library`` < ``max_library_corr`` (and optional
        ``incremental_sharpe_delta >= 0`` if supplied).
-    5. **OOS Lifecycle Health**: trailing 12m/24m lifecycle state must not be ``RETIRED``.
+    5. **OOS Lifecycle Health**: horizon-adjusted trailing 12m/24m lifecycle state
+       must not be ``RETIRED``.
     6. **Net Long-Only Tradability & Quantile Monotonicity** (when ``require_long_only=True``):
        runs canonical ``factor_portfolios`` + ``summarize_portfolios`` net of
-       ``buy_cost_bps`` / ``sell_cost_bps``; requires top-quantile active excess >=
-       ``min_top_active_excess``, top-minus-bottom net spread >= ``min_long_short_spread``,
-       and quantile Spearman monotonicity >= ``min_monotonicity``. Factors that pass
-       Gates 1-5 but fail Gate 6 while showing strong bottom-quantile avoidance
-       (``bottom_active_excess <= -min_gate_short_avoidance``) are routed to
-       ``GATE_ONLY`` (risk/landmine filter rather than long-only alpha).
+       ``buy_cost_bps`` / ``sell_cost_bps`` at ``entry_shift``; requires
+       ``top_active_excess >= min_top_active_excess``,
+       ``long_short_spread >= min_long_short_spread``, and
+       ``quantile_monotonicity >= min_monotonicity``. Factors passing Gates 1-5
+       but failing Gate 6 route to ``GATE_ONLY`` only when Q1 significantly lags
+       BOTH the benchmark (``bottom_active_excess <= -min_gate_short_avoidance``)
+       AND the remaining groups ``Q2..Qn`` (``mean(Q2..Qn) - Q1 >= min_gate_short_avoidance``).
     """
+    if entry_shift < 0:
+        raise ValueError(f"entry_shift must be >= 0, got {entry_shift}")
+    if primary_horizon < 1:
+        raise ValueError(f"primary_horizon must be >= 1, got {primary_horizon}")
+    if min_cross_section < 2:
+        raise ValueError(f"min_cross_section must be >= 2, got {min_cross_section}")
+
     common_dates = factor.index.intersection(close.index).intersection(eligible.index).sort_values()
     common_assets = factor.columns.intersection(close.columns).intersection(eligible.columns)
     if len(common_dates) == 0 or len(common_assets) == 0:
@@ -359,25 +509,16 @@ def audit_factor_admission(
         detail=f"mean coverage={mean_cov:.3f} (min {min_coverage:.2f})",
     )
 
-    # Gate 2: Non-overlapping primary_horizon Rank ICIR + half-split sign consistency
-    fwd_primary = c_al.shift(-primary_horizon) / c_al - 1.0
-    daily_ic = _daily_rank_ic(f_al, fwd_primary, e_al)
-    non_overlap = daily_ic.iloc[::primary_horizon]
+    # Entry-aligned close price for tradable forward returns (close[t + entry_shift])
+    c_entry = c_al.shift(-entry_shift) if entry_shift > 0 else c_al
 
-    if len(non_overlap) >= 4:
-        no_mean = float(non_overlap.mean())
-        no_std = float(non_overlap.std(ddof=1))
-        ann_factor = np.sqrt(252.0 / float(primary_horizon))
-        no_icir = (no_mean / no_std) * ann_factor if no_std > 1e-12 else 0.0
-        mid = len(non_overlap) // 2
-        first_ic = float(non_overlap.iloc[:mid].mean())
-        second_ic = float(non_overlap.iloc[mid:].mean())
-        same_sign = bool((first_ic * second_ic) > 0.0)
-    else:
-        no_icir = 0.0
-        first_ic = 0.0
-        second_ic = 0.0
-        same_sign = False
+    # Gate 2: All-phase non-overlapping primary_horizon Rank ICIR + half-split sign consistency
+    fwd_primary = c_al.shift(-(entry_shift + primary_horizon)) / c_entry - 1.0
+    daily_ic = _daily_rank_ic(f_al, fwd_primary, e_al, min_cross_section=min_cross_section)
+    no_icir, first_ic, second_ic, no_tstat, no_pval = _phase_averaged_non_overlapping_stats(
+        daily_ic, primary_horizon
+    )
+    same_sign = bool((first_ic * second_ic) > 0.0)
 
     effective_direction: Literal[1, -1] = (
         direction if direction is not None else (1 if no_icir >= 0.0 else -1)
@@ -395,62 +536,41 @@ def audit_factor_admission(
         metric_value=signed_no_icir,
         threshold=min_icir,
         detail=(
-            f"non-overlap {primary_horizon}d signed_ICIR={signed_no_icir:+.3f} "
-            f"(dir={effective_direction:+d}), H1_IC={first_ic:+.4f}, "
-            f"H2_IC={second_ic:+.4f}, same_sign={same_sign}"
+            f"non-overlap {primary_horizon}d (shift={entry_shift}) signed_ICIR={signed_no_icir:+.3f} "
+            f"(dir={effective_direction:+d}, t={no_tstat:+.2f}, p={no_pval:.3g}), "
+            f"H1_IC={first_ic:+.4f}, H2_IC={second_ic:+.4f}, same_sign={same_sign}"
         ),
     )
 
-    # Gate 3: Delayed 1-day IC decay curve & half-life
-    daily_ret_1d = c_al.shift(-1) / c_al - 1.0
+    # Gate 3: Delayed 1-day IC decay curve & half-life (strictly aligned to entry_shift & effective_direction)
+    daily_ret_1d = c_al.shift(-(entry_shift + 1)) / c_entry - 1.0
     lag_grid = sorted(set((1,) + tuple(horizons) + (primary_horizon,)))
     delayed_ics: dict[int, float] = {}
     for lag in lag_grid:
         shifted_ret = daily_ret_1d.shift(-(lag - 1)) if lag > 1 else daily_ret_1d
-        ic_l = _daily_rank_ic(f_al, shifted_ret, e_al)
+        ic_l = _daily_rank_ic(f_al, shifted_ret, e_al, min_cross_section=min_cross_section)
         delayed_ics[lag] = float(ic_l.mean()) if len(ic_l) > 0 else 0.0
 
-    hl_direction: Literal[1, -1] = (
-        direction if direction is not None else (1 if delayed_ics[1] >= 0.0 else -1)
-    )
-    hl_res = discrete_half_life(
-        delayed_ics,
-        direction=hl_direction,
-        allow_interpolation=True,
-    )
-    if hl_res.half_life is not None and np.isfinite(hl_res.half_life):
-        hl_days = float(hl_res.half_life)
-    elif hl_res.reason == "NOT_REACHED":
-        hl_days = float(max(lag_grid))
-    else:
-        hl_days = 0.0
+    hl_days = _compute_robust_half_life(delayed_ics, direction=effective_direction)
 
-    # Short-horizon non-overlapping ICIR + half-split sign consistency for ENTRY_OVERLAY
+    # Short-horizon all-phase non-overlapping ICIR + half-split sign consistency for ENTRY_OVERLAY
     short_h = min(horizons)
-    fwd_short = c_al.shift(-short_h) / c_al - 1.0
-    short_no = _daily_rank_ic(f_al, fwd_short, e_al).iloc[::short_h]
-    if len(short_no) >= 4 and float(short_no.std(ddof=1)) > 1e-12:
-        raw_short_icir = (
-            float(short_no.mean()) / float(short_no.std(ddof=1)) * np.sqrt(252.0 / float(short_h))
-        )
-        short_icir = (
-            float(raw_short_icir * float(direction))
-            if direction is not None
-            else abs(raw_short_icir)
-        )
-        s_mid = len(short_no) // 2
-        s_first = float(short_no.iloc[:s_mid].mean())
-        s_second = float(short_no.iloc[s_mid:].mean())
-        short_same_sign = bool((s_first * s_second) > 0.0)
-        short_dir_consistent = (
-            True
-            if direction is None
-            else bool((s_first * float(direction) > 0.0) and (s_second * float(direction) > 0.0))
-        )
-    else:
-        short_icir = 0.0
-        short_same_sign = False
-        short_dir_consistent = False
+    fwd_short = c_al.shift(-(entry_shift + short_h)) / c_entry - 1.0
+    short_daily_ic = _daily_rank_ic(f_al, fwd_short, e_al, min_cross_section=min_cross_section)
+    raw_short_icir, s_first, s_second, _, _ = _phase_averaged_non_overlapping_stats(
+        short_daily_ic, short_h
+    )
+    short_icir = (
+        float(raw_short_icir * float(direction))
+        if direction is not None
+        else abs(raw_short_icir)
+    )
+    short_same_sign = bool((s_first * s_second) > 0.0)
+    short_dir_consistent = (
+        True
+        if direction is None
+        else bool((s_first * float(direction) > 0.0) and (s_second * float(direction) > 0.0))
+    )
 
     g3_pass = bool(hl_days >= min_half_life_days)
     g3 = AdmissionGateCheck(
@@ -460,7 +580,7 @@ def audit_factor_admission(
         threshold=min_half_life_days,
         detail=(
             f"half_life={hl_days:.1f}d (min {min_half_life_days:.1f}d), "
-            f"short_{short_h}d_ICIR={short_icir:.3f}"
+            f"short_{short_h}d_ICIR={short_icir:.3f}, short_same_sign={short_same_sign}"
         ),
     )
 
@@ -479,6 +599,7 @@ def audit_factor_admission(
             eligible=e_al,
             method="spearman",
             corr_threshold=max_library_corr,
+            min_cross_section=min_cross_section,
         )
         max_corr = float(c_res.max_abs_correlation.get(factor_name, 0.0))
 
@@ -499,11 +620,12 @@ def audit_factor_admission(
         ),
     )
 
-    # Gate 5: Lifecycle health (oriented by effective_direction)
+    # Gate 5: Horizon-adjusted lifecycle health (oriented by effective_direction)
     oriented_ic = daily_ic * float(effective_direction)
     lc = evaluate_factor_lifecycle(
         oriented_ic,
         periods_per_month=periods_per_month,
+        horizon=primary_horizon,
     )
     g5_pass = lc.current_state != "RETIRED"
     g5 = AdmissionGateCheck(
@@ -533,6 +655,7 @@ def audit_factor_admission(
             f_oriented,
             c_al,
             e_al,
+            entry_shift=entry_shift,
             primary_horizon=primary_horizon,
             rebalance_every=reb,
             n_groups=n_groups,
@@ -564,12 +687,21 @@ def audit_factor_admission(
         g6_pass = True
 
     base_5_pass = g1_pass and g2_pass and g3_pass and g4_pass and g5_pass
+    # GATE_ONLY requires Q1 to lag BOTH benchmark AND the rest of the universe (Q2..Qn),
+    # preventing high-turnover uniform cost drag from masquerading as a landmine filter.
+    rest_vs_q1 = (
+        float(np.mean(group_cagrs[1:]) - group_cagrs[0])
+        if len(group_cagrs) >= 2 and all(np.isfinite(x) for x in group_cagrs)
+        else float("nan")
+    )
     gate_only_ok = bool(
         require_long_only
         and base_5_pass
         and (not g6_pass)
         and np.isfinite(bot_active)
+        and np.isfinite(rest_vs_q1)
         and bot_active <= -min_gate_short_avoidance
+        and rest_vs_q1 >= min_gate_short_avoidance
     )
 
     if base_5_pass and g6_pass:
@@ -611,6 +743,8 @@ def audit_factor_admission(
         long_short_spread=ls_spread,
         quantile_monotonicity=mono,
         group_cagrs=group_cagrs,
+        non_overlapping_tstat=float(no_tstat),
+        non_overlapping_pvalue=float(no_pval),
     )
 
 
@@ -620,70 +754,92 @@ def audit_factor_batch(
     *,
     eligible: pd.DataFrame,
     existing_library: dict[str, pd.DataFrame] | None = None,
+    directions: dict[str, Literal[1, -1]] | None = None,
     primary_horizon: int = 20,
+    entry_shift: int = 1,
+    min_cross_section: int = 10,
+    max_library_corr: float = 0.75,
+    fdr_method: Literal["BH", "BY"] = "BH",
+    fdr_alpha: float | None = None,
     **audit_kwargs: Any,
 ) -> BatchAdmissionResult:
     """Audit multiple candidate factors jointly with greedy priority-ordered deduplication.
 
-    Candidates are ranked by their non-overlapping ``primary_horizon`` ``|ICIR|``
-    (descending, deterministic tie-break by factor name) and evaluated sequentially
-    against ``existing_library`` plus all candidates already admitted to ``MAIN_POOL``
-    in the same batch. This prevents near-duplicate candidates in a single research
-    batch from simultaneously passing Gate 4.
+    Candidates are ranked by their all-phase non-overlapping ``primary_horizon``
+    signed/abs ``ICIR`` (descending, deterministic tie-break by factor name) and
+    evaluated sequentially:
+    - ``MAIN_POOL`` winners are added to ``active_library`` immediately so
+      near-duplicate candidates cannot simultaneously pass Gate 4.
+    - ``GATE_ONLY`` winners are additionally deduplicated against previously
+      admitted ``GATE_ONLY`` factors (without blocking superior ``MAIN_POOL``
+      alphas).
+    - Optional batch-level multiple-testing FDR (``fdr_alpha``) rejects
+      ``MAIN_POOL`` / ``GATE_ONLY`` / ``ENTRY_OVERLAY`` candidates whose
+      adjusted q-value exceeds ``fdr_alpha``.
     """
+    summary_cols = [
+        "factor_name",
+        "route",
+        "admitted",
+        "effective_direction",
+        "non_overlapping_icir",
+        "non_overlapping_tstat",
+        "raw_p",
+        "fdr_q",
+        "half_life_days",
+        "max_library_corr",
+        "top_group_cagr",
+        "top_active_excess",
+        "bottom_active_excess",
+        "long_short_spread",
+        "quantile_monotonicity",
+        "lifecycle_state",
+        "failed_gates",
+    ]
     if not candidates:
-        empty_summary = pd.DataFrame(
-            columns=[
-                "factor_name",
-                "route",
-                "admitted",
-                "effective_direction",
-                "non_overlapping_icir",
-                "half_life_days",
-                "max_library_corr",
-                "top_group_cagr",
-                "top_active_excess",
-                "bottom_active_excess",
-                "long_short_spread",
-                "quantile_monotonicity",
-                "lifecycle_state",
-                "failed_gates",
-            ]
-        )
         return BatchAdmissionResult(
             results={},
-            summary=empty_summary,
+            summary=pd.DataFrame(columns=summary_cols),
             main_pool=(),
             gate_only=(),
             entry_overlay=(),
             rejected=(),
         )
 
-    # 1. Pre-score non-overlapping |ICIR| to establish deterministic greedy dedup priority
+    global_dir: Literal[1, -1] | None = audit_kwargs.pop("direction", None)
+
+    # 1. Pre-score all-phase non-overlapping ICIR to establish deterministic greedy priority
+    c_entry = close.shift(-entry_shift) if entry_shift > 0 else close
+    fwd_primary = close.shift(-(entry_shift + primary_horizon)) / c_entry - 1.0
     priorities: list[tuple[float, str]] = []
-    fwd_primary = close.shift(-primary_horizon) / close - 1.0
+    raw_pvals: dict[str, float | None] = {}
+
     for name, f_df in candidates.items():
         common_dates = f_df.index.intersection(close.index).intersection(eligible.index).sort_values()
         common_assets = f_df.columns.intersection(close.columns).intersection(eligible.columns)
         if len(common_dates) == 0 or len(common_assets) == 0:
             priorities.append((0.0, name))
+            raw_pvals[name] = 1.0
             continue
         f_al = f_df.reindex(index=common_dates, columns=common_assets)
         r_al = fwd_primary.reindex(index=common_dates, columns=common_assets)
         e_al = eligible.reindex(index=common_dates, columns=common_assets).fillna(False).astype(bool)
-        no_ic = _daily_rank_ic(f_al, r_al, e_al).iloc[::primary_horizon]
-        if len(no_ic) >= 4 and float(no_ic.std(ddof=1)) > 1e-12:
-            icir = abs(
-                float(no_ic.mean()) / float(no_ic.std(ddof=1)) * np.sqrt(252.0 / float(primary_horizon))
-            )
-        else:
-            icir = 0.0
-        priorities.append((icir, name))
+        daily_ic = _daily_rank_ic(f_al, r_al, e_al, min_cross_section=min_cross_section)
+        med_icir, _, _, _, p_val = _phase_averaged_non_overlapping_stats(daily_ic, primary_horizon)
+        cand_dir = directions.get(name, global_dir) if directions else global_dir
+        score = float(med_icir * float(cand_dir)) if cand_dir is not None else abs(med_icir)
+        priorities.append((score, name))
+        raw_pvals[name] = p_val
 
     ordered_names = [name for _, name in sorted(priorities, key=lambda item: (-item[0], item[1]))]
 
-    # 2. Sequential greedy audit adding each MAIN_POOL winner to the active library
+    fdr_df = adjust_pvalues(raw_pvals, method=fdr_method)
+    fdr_q_map = dict(zip(fdr_df["hypothesis_id"], fdr_df["adjusted_p"], strict=True))
+
+    # 2. Sequential greedy audit adding each MAIN_POOL winner to active_library
+    #    and deduplicating GATE_ONLY against already-admitted GATE_ONLY factors
     active_library: dict[str, pd.DataFrame] = dict(existing_library) if existing_library else {}
+    active_gate_library: dict[str, pd.DataFrame] = {}
     results: dict[str, FactorAdmissionResult] = {}
     main_pool: list[str] = []
     gate_only: list[str] = []
@@ -692,6 +848,7 @@ def audit_factor_batch(
     rows: list[dict[str, Any]] = []
 
     for name in ordered_names:
+        cand_dir = directions.get(name, global_dir) if directions else global_dir
         res = audit_factor_admission(
             name,
             candidates[name],
@@ -699,14 +856,98 @@ def audit_factor_batch(
             eligible=eligible,
             existing_library=active_library if active_library else None,
             primary_horizon=primary_horizon,
+            entry_shift=entry_shift,
+            min_cross_section=min_cross_section,
+            max_library_corr=max_library_corr,
+            direction=cand_dir,
             **audit_kwargs,
         )
+
+        # Deduplicate GATE_ONLY against previously admitted GATE_ONLY factors
+        if res.route == "GATE_ONLY" and active_gate_library:
+            gate_check_dict = dict(active_gate_library)
+            gate_check_dict[name] = candidates[name]
+            g_corr_res = factor_correlation_matrix(
+                gate_check_dict,
+                eligible=eligible,
+                method="spearman",
+                corr_threshold=max_library_corr,
+                min_cross_section=min_cross_section,
+            )
+            gate_max_corr = float(g_corr_res.max_abs_correlation.get(name, 0.0))
+            if gate_max_corr >= max_library_corr:
+                new_gates = list(res.gates)
+                new_gates[3] = AdmissionGateCheck(
+                    name="gate4_low_corr_incremental",
+                    passed=False,
+                    metric_value=max(res.max_library_corr, gate_max_corr),
+                    threshold=max_library_corr,
+                    detail=(
+                        f"max_gate_lib_corr={gate_max_corr:.3f} (>={max_library_corr:.2f}, "
+                        "duplicate of admitted GATE_ONLY)"
+                    ),
+                )
+                res = FactorAdmissionResult(
+                    factor_name=res.factor_name,
+                    admitted=False,
+                    route="REJECT",
+                    gates=tuple(new_gates),
+                    non_overlapping_icir=res.non_overlapping_icir,
+                    first_half_ic=res.first_half_ic,
+                    second_half_ic=res.second_half_ic,
+                    half_life_days=res.half_life_days,
+                    max_library_corr=max(res.max_library_corr, gate_max_corr),
+                    lifecycle_state=res.lifecycle_state,
+                    effective_direction=res.effective_direction,
+                    top_group_cagr=res.top_group_cagr,
+                    top_active_excess=res.top_active_excess,
+                    bottom_active_excess=res.bottom_active_excess,
+                    long_short_spread=res.long_short_spread,
+                    quantile_monotonicity=res.quantile_monotonicity,
+                    group_cagrs=res.group_cagrs,
+                    non_overlapping_tstat=res.non_overlapping_tstat,
+                    non_overlapping_pvalue=res.non_overlapping_pvalue,
+                )
+
+        # Optional batch-level FDR enforcement
+        q_val = float(fdr_q_map.get(name, 1.0))
+        if fdr_alpha is not None and res.admitted and q_val > fdr_alpha:
+            fdr_gate = AdmissionGateCheck(
+                name="gate_batch_fdr",
+                passed=False,
+                metric_value=q_val,
+                threshold=fdr_alpha,
+                detail=f"{fdr_method}_q={q_val:.4f} (max {fdr_alpha:.3f})",
+            )
+            res = FactorAdmissionResult(
+                factor_name=res.factor_name,
+                admitted=False,
+                route="REJECT",
+                gates=res.gates + (fdr_gate,),
+                non_overlapping_icir=res.non_overlapping_icir,
+                first_half_ic=res.first_half_ic,
+                second_half_ic=res.second_half_ic,
+                half_life_days=res.half_life_days,
+                max_library_corr=res.max_library_corr,
+                lifecycle_state=res.lifecycle_state,
+                effective_direction=res.effective_direction,
+                top_group_cagr=res.top_group_cagr,
+                top_active_excess=res.top_active_excess,
+                bottom_active_excess=res.bottom_active_excess,
+                long_short_spread=res.long_short_spread,
+                quantile_monotonicity=res.quantile_monotonicity,
+                group_cagrs=res.group_cagrs,
+                non_overlapping_tstat=res.non_overlapping_tstat,
+                non_overlapping_pvalue=res.non_overlapping_pvalue,
+            )
+
         results[name] = res
         if res.route == "MAIN_POOL":
             main_pool.append(name)
             active_library[name] = candidates[name]
         elif res.route == "GATE_ONLY":
             gate_only.append(name)
+            active_gate_library[name] = candidates[name]
         elif res.route == "ENTRY_OVERLAY":
             entry_overlay.append(name)
         else:
@@ -720,6 +961,9 @@ def audit_factor_batch(
                 "admitted": res.admitted,
                 "effective_direction": res.effective_direction,
                 "non_overlapping_icir": res.non_overlapping_icir,
+                "non_overlapping_tstat": res.non_overlapping_tstat,
+                "raw_p": res.non_overlapping_pvalue,
+                "fdr_q": q_val,
                 "half_life_days": res.half_life_days,
                 "max_library_corr": res.max_library_corr,
                 "top_group_cagr": res.top_group_cagr,
@@ -732,7 +976,7 @@ def audit_factor_batch(
             }
         )
 
-    summary_df = pd.DataFrame(rows)
+    summary_df = pd.DataFrame(rows, columns=summary_cols)
     return BatchAdmissionResult(
         results=results,
         summary=summary_df,

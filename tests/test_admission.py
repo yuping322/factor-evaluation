@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import math
+
 import numpy as np
 import pandas as pd
 
 import factor_evaluation as fe
+from factor_evaluation.admission import _compute_robust_half_life
 
 
 def _make_persistent_panel(seed: int = 202, n_dates: int = 320, n_assets: int = 40):
@@ -25,7 +28,32 @@ def _make_persistent_panel(seed: int = 202, n_dates: int = 320, n_assets: int = 
     return dates, assets, close, good_factor, noise_factor, elig
 
 
-def test_factor_lifecycle_transitions() -> None:
+def _make_hump_panel(seed: int = 404, n_dates: int = 340, n_assets: int = 50):
+    rng = np.random.default_rng(seed)
+    dates = pd.bdate_range("2020-01-01", periods=n_dates)
+    assets = [f"S{i:03d}" for i in range(n_assets)]
+
+    latent = np.zeros((n_dates, n_assets))
+    for t in range(1, n_dates):
+        latent[t] = 0.96 * latent[t - 1] + rng.standard_normal(n_assets)
+
+    daily_ret = np.zeros((n_dates, n_assets))
+    for t in range(n_dates):
+        q = pd.Series(latent[t]).rank(pct=True).to_numpy()
+        drift = np.where(
+            q <= 0.20,
+            -0.0040,
+            np.where(q <= 0.40, 0.0010, np.where(q <= 0.60, 0.0028, np.where(q <= 0.80, 0.0020, -0.0005))),
+        )
+        daily_ret[t] = drift + rng.normal(0.0, 0.010, n_assets)
+
+    close = pd.DataFrame(100.0 * np.cumprod(1.0 + daily_ret, axis=0), index=dates, columns=assets)
+    factor = pd.DataFrame(latent, index=dates, columns=assets)
+    elig = pd.DataFrame(True, index=dates, columns=assets)
+    return close, factor, elig
+
+
+def test_factor_lifecycle_transitions_and_horizon_scaling() -> None:
     rng = np.random.default_rng(101)
     dates = pd.bdate_range("2018-01-01", periods=21 * 36)
     # Strong first 12m, then dead/negative for 24m
@@ -37,6 +65,13 @@ def test_factor_lifecycle_transitions() -> None:
     assert lc.state_history.iloc[21 * 12 - 1] == "ACTIVE"
     assert lc.current_state == "RETIRED"
     assert lc.consecutive_weak_months >= 12
+
+    # Overlapping 20d IC must scale IR by 1 / sqrt(20), not inflate by sqrt(20)
+    lc_h20 = fe.evaluate_factor_lifecycle(
+        ic, watchlist_months=12, retire_months=24, periods_per_month=21, horizon=20
+    )
+    assert math.isclose(lc_h20.trailing_12m_ir, lc.trailing_12m_ir / math.sqrt(20.0), rel_tol=1e-9)
+    assert math.isclose(lc_h20.trailing_24m_ir, lc.trailing_24m_ir / math.sqrt(20.0), rel_tol=1e-9)
 
 
 def test_audit_factor_admission_main_vs_reject() -> None:
@@ -57,6 +92,8 @@ def test_audit_factor_admission_main_vs_reject() -> None:
     assert res_good.top_active_excess > 0.0
     assert res_good.long_short_spread > 0.0
     assert res_good.quantile_monotonicity >= 0.50
+    assert np.isfinite(res_good.non_overlapping_tstat)
+    assert 0.0 <= res_good.non_overlapping_pvalue <= 1.0
 
     # Redundant clone should be rejected by Gate 4
     res_dup = fe.audit_factor_admission(
@@ -104,34 +141,70 @@ def test_audit_explicit_direction_enforced_in_gate2() -> None:
     assert res_right_dir.effective_direction == -1
 
 
+def test_entry_shift_blocks_untradable_day1_illusion() -> None:
+    """A signal that only predicts t->t+1 (untradable at entry_shift=1) must be rejected."""
+    rng = np.random.default_rng(606)
+    n_dates, n_assets = 300, 40
+    dates = pd.bdate_range("2020-01-01", periods=n_dates)
+    assets = [f"E{i:03d}" for i in range(n_assets)]
+
+    raw_ret = rng.normal(0.0, 0.015, (n_dates, n_assets))
+    close = pd.DataFrame(100.0 * np.cumprod(1.0 + raw_ret, axis=0), index=dates, columns=assets)
+    # Factor peeks strictly at next-day return r[t+1] (tradable ONLY at entry_shift=0, zero skill at shift=1)
+    day1_only = pd.DataFrame(raw_ret, index=dates, columns=assets).shift(-1).fillna(0.0)
+    elig = pd.DataFrame(True, index=dates, columns=assets)
+
+    res_shift1 = fe.audit_factor_admission(
+        "day1_illusion",
+        day1_only,
+        close,
+        eligible=elig,
+        entry_shift=1,
+        direction=1,
+        min_icir=0.45,
+    )
+    assert res_shift1.admitted is False
+    assert res_shift1.route == "REJECT"
+    assert res_shift1.gates[1].passed is False
+
+
+def test_gate6_survives_single_stock_suspension_nan() -> None:
+    """A mid-holding-period stock suspension (NaN close) must not kill the entire quintile portfolio."""
+    _, _, close, good_factor, _, elig = _make_persistent_panel(seed=202)
+    close_susp = close.copy()
+    elig_susp = elig.copy()
+    # Suspend 3 stocks for 5 days right in the middle of a holding period
+    close_susp.iloc[65:70, 0:3] = np.nan
+    elig_susp.iloc[65:70, 0:3] = False
+
+    res = fe.audit_factor_admission(
+        "persistent_with_suspension",
+        good_factor,
+        close_susp,
+        eligible=elig_susp,
+        direction=1,
+        min_icir=0.45,
+    )
+    assert res.route == "MAIN_POOL"
+    assert res.admitted is True
+    assert all(np.isfinite(x) for x in res.group_cagrs)
+
+
+def test_delayed_onset_slow_factor_half_life() -> None:
+    """Noisy lag=1 <= 0 with strong positive lag=5,10,20 must not collapse half-life to 0."""
+    delayed = {1: -0.001, 5: 0.012, 10: 0.015, 20: 0.014}
+    hl = _compute_robust_half_life(delayed, direction=1)
+    assert hl == 20.0
+
+    # Genuine fast decay from lag=1 still yields short half-life
+    fast = {1: 0.030, 5: 0.004, 10: 0.001, 20: 0.000}
+    hl_fast = _compute_robust_half_life(fast, direction=1)
+    assert hl_fast < 5.0
+
+
 def test_gate6_routes_hump_short_avoidance_factor_to_gate_only() -> None:
     """A hump-shaped factor (Q1 crashes, Q3 peaks, Q5 lags benchmark) must route to GATE_ONLY."""
-    rng = np.random.default_rng(404)
-    n_dates, n_assets = 340, 50
-    dates = pd.bdate_range("2020-01-01", periods=n_dates)
-    assets = [f"S{i:03d}" for i in range(n_assets)]
-
-    # Persistent latent score
-    latent = np.zeros((n_dates, n_assets))
-    for t in range(1, n_dates):
-        latent[t] = 0.96 * latent[t - 1] + rng.standard_normal(n_assets)
-
-    # Construct non-linear return response: Q1 (bottom 20%) crashes strongly,
-    # Q3 (middle) outperforms, Q5 (top 20%) lags benchmark -> positive linear Rank IC
-    # because Q1 is so bad, yet Q5 long-only active excess is negative!
-    daily_ret = np.zeros((n_dates, n_assets))
-    for t in range(n_dates):
-        q = pd.Series(latent[t]).rank(pct=True).to_numpy()
-        drift = np.where(
-            q <= 0.20,
-            -0.0040,
-            np.where(q <= 0.40, 0.0010, np.where(q <= 0.60, 0.0028, np.where(q <= 0.80, 0.0020, -0.0005))),
-        )
-        daily_ret[t] = drift + rng.normal(0.0, 0.010, n_assets)
-
-    close = pd.DataFrame(100.0 * np.cumprod(1.0 + daily_ret, axis=0), index=dates, columns=assets)
-    factor = pd.DataFrame(latent, index=dates, columns=assets)
-    elig = pd.DataFrame(True, index=dates, columns=assets)
+    close, factor, elig = _make_hump_panel(seed=404)
 
     # Legacy 5-gate mode (require_long_only=False) would admit it to MAIN_POOL
     res_legacy = fe.audit_factor_admission(
@@ -161,8 +234,8 @@ def test_gate6_routes_hump_short_avoidance_factor_to_gate_only() -> None:
     assert res_v6.admitted is True
 
 
-def test_audit_factor_batch_greedy_dedup() -> None:
-    """Near-duplicate candidates in the same batch must be deduplicated greedily."""
+def test_audit_factor_batch_greedy_dedup_gate_only_and_fdr() -> None:
+    """Batch audit deduplicates MAIN_POOL & GATE_ONLY clones, supports per-factor directions & FDR."""
     _, _, close, good_factor, _, elig = _make_persistent_panel(seed=505)
     rng = np.random.default_rng(506)
     near_dup = good_factor + pd.DataFrame(
@@ -175,6 +248,7 @@ def test_audit_factor_batch_greedy_dedup() -> None:
     unstable_flip = good_factor.copy()
     unstable_flip.iloc[mid:] = -unstable_flip.iloc[mid:]
 
+    # Inverted good factor with explicit per-factor direction=-1 -> competes with alpha_primary
     batch = fe.audit_factor_batch(
         {
             "alpha_primary": good_factor,
@@ -183,8 +257,10 @@ def test_audit_factor_batch_greedy_dedup() -> None:
         },
         close,
         eligible=elig,
+        directions={"alpha_primary": 1, "alpha_clone": 1, "unstable_flip": 1},
         min_icir=0.45,
         max_library_corr=0.75,
+        fdr_alpha=0.10,
     )
 
     assert len(batch.main_pool) == 1
@@ -194,7 +270,24 @@ def test_audit_factor_batch_greedy_dedup() -> None:
     assert batch.results[other].gates[3].passed is False
     assert "unstable_flip" in batch.rejected
     assert batch.results["unstable_flip"].gates[1].passed is False
-    assert set(batch.summary["factor_name"]) == {"alpha_primary", "alpha_clone", "unstable_flip"}
+    assert {"raw_p", "fdr_q", "non_overlapping_tstat"}.issubset(set(batch.summary.columns))
+
+    # Duplicate GATE_ONLY candidates must also be deduplicated
+    h_close, h_factor, h_elig = _make_hump_panel(seed=404)
+    h_dup = h_factor + pd.DataFrame(
+        rng.normal(0.0, 0.05, h_factor.shape),
+        index=h_factor.index,
+        columns=h_factor.columns,
+    )
+    gate_batch = fe.audit_factor_batch(
+        {"hump_a": h_factor, "hump_b": h_dup},
+        h_close,
+        eligible=h_elig,
+        direction=1,
+        max_library_corr=0.75,
+    )
+    assert len(gate_batch.gate_only) == 1
+    assert len(gate_batch.rejected) == 1
 
     # Empty batch returns clean empty structure
     empty_batch = fe.audit_factor_batch({}, close, eligible=elig)
