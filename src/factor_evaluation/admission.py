@@ -5,8 +5,13 @@ Pure NumPy/Pandas implementation with zero SciPy dependencies and 100% determini
 
 from __future__ import annotations
 
+import json
 import math
+import os
+import tempfile
 from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any, Literal
 
 import numpy as np
@@ -1157,6 +1162,83 @@ def audit_factor_batch(
     )
 
 
+def export_admitted_factors_manifest(
+    batch: BatchAdmissionResult,
+    output_path: str | Path | None = None,
+    *,
+    factor_compute_commit: str = "",
+    factor_evaluation_commit: str = "",
+    generated_at: str | None = None,
+    default_horizon: int = 20,
+) -> dict[str, Any]:
+    """Export admitted factors (MAIN_POOL / GATE_ONLY / ENTRY_OVERLAY) as ``factor_manifest/1.0``.
+
+    Consumed read-only by ``strategy-evaluation`` Gate 1 whitelist validation.
+
+    Notes
+    -----
+    - ``gate6_pass`` is ``True`` only when at least one Gate 6 / tradability check is present
+      and passed (preventing vacuous truth when Gate 6 was skipped).
+    - ``best_horizon`` is a rounded half-life proxy (falling back to ``default_horizon`` when
+      ``half_life_days`` is missing, non-finite, or ``< 1.0``).
+    - When ``output_path`` is omitted, this function is purely in-memory; pass an explicit
+      ``generated_at`` ISO timestamp for fully deterministic output. When ``output_path`` is
+      provided, JSON is written atomically via temporary file + ``os.replace``.
+    """
+    fallback_horizon = validate_int(default_horizon, "default_horizon", min_value=1)
+    factors_map: dict[str, dict[str, Any]] = {}
+    for name, res in sorted(batch.results.items(), key=lambda kv: str(kv[0])):
+        if not res.admitted or res.route == "REJECT":
+            continue
+        raw_dir = 1 if res.effective_direction is None else res.effective_direction
+        if raw_dir not in (-1, 1):
+            raise ValueError(
+                f"Factor {name!r} has invalid effective_direction={raw_dir!r}; expected 1 or -1."
+            )
+        g6_checks = [
+            g for g in res.gates if "gate6" in g.name.lower() or "tradab" in g.name.lower()
+        ]
+        gate6_ok = bool(g6_checks) and all(g.passed for g in g6_checks)
+        if (
+            res.half_life_days is not None
+            and np.isfinite(res.half_life_days)
+            and res.half_life_days >= 1.0
+        ):
+            best_h = int(round(float(res.half_life_days)))
+        else:
+            best_h = fallback_horizon
+        factors_map[str(name)] = {
+            "route": str(res.route),
+            "direction": int(raw_dir),
+            "best_horizon": best_h,
+            "gate6_pass": bool(gate6_ok),
+        }
+
+    manifest: dict[str, Any] = {
+        "schema_version": "factor_manifest/1.0",
+        "factor_compute_commit": str(factor_compute_commit),
+        "factor_evaluation_commit": str(factor_evaluation_commit),
+        "generated_at": generated_at or datetime.now(UTC).isoformat(),
+        "factors": factors_map,
+    }
+    if output_path is not None:
+        out = Path(output_path)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        payload = json.dumps(manifest, indent=2, ensure_ascii=False)
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=f".{out.name}.", suffix=".tmp", dir=str(out.parent)
+        )
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(payload)
+            os.replace(tmp_name, out)
+        except BaseException:
+            if os.path.exists(tmp_name):
+                os.unlink(tmp_name)
+            raise
+    return manifest
+
+
 __all__ = [
     "AdmissionGateCheck",
     "BatchAdmissionResult",
@@ -1167,4 +1249,5 @@ __all__ = [
     "audit_factor_admission",
     "audit_factor_batch",
     "evaluate_factor_lifecycle",
+    "export_admitted_factors_manifest",
 ]
