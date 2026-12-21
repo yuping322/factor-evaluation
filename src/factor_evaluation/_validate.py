@@ -24,9 +24,11 @@ def validate_float(
     name: str,
     *,
     min_value: float | None = None,
+    min_exclusive: float | None = None,
+    max_inclusive: float | None = None,
     max_exclusive: float | None = None,
 ) -> float:
-    """Validate a finite real parameter (rejecting booleans and complex numbers)."""
+    """Validate a finite real parameter (rejecting booleans, NaN, inf, and complex numbers)."""
     if isinstance(value, (bool, np.bool_)) or not isinstance(
         value, (int, float, np.integer, np.floating)
     ):
@@ -36,9 +38,23 @@ def validate_float(
         raise ValueError(f"Parameter '{name}' must be finite, got {result}.")
     if min_value is not None and result < min_value:
         raise ValueError(f"Parameter '{name}' must be >= {min_value}, got {result}.")
+    if min_exclusive is not None and result <= min_exclusive:
+        raise ValueError(f"Parameter '{name}' must be > {min_exclusive}, got {result}.")
+    if max_inclusive is not None and result > max_inclusive:
+        raise ValueError(f"Parameter '{name}' must be <= {max_inclusive}, got {result}.")
     if max_exclusive is not None and result >= max_exclusive:
         raise ValueError(f"Parameter '{name}' must be < {max_exclusive}, got {result}.")
     return result
+
+
+def validate_unique_axes(frame: Any, name: str) -> None:
+    """Validate that a DataFrame has unique index and column labels."""
+    if not isinstance(frame, pd.DataFrame):
+        raise TypeError(f"Parameter '{name}' must be a pandas DataFrame, got {type(frame).__name__}.")
+    if not frame.index.is_unique:
+        raise ValueError(f"Parameter '{name}' index must not contain duplicate labels.")
+    if not frame.columns.is_unique:
+        raise ValueError(f"Parameter '{name}' columns must not contain duplicate labels.")
 
 
 def validate_method(value: Any) -> Literal["rank", "pearson"]:

@@ -914,12 +914,14 @@ def audit_factor_batch(
     fwd_primary = c_exit.shift(-(entry_shift + primary_horizon)) / c_entry - 1.0
     priorities: list[tuple[float, str]] = []
     raw_pvals: dict[str, float | None] = {}
+    no_overlap_names: set[str] = set()
 
     for name, f_df in candidates.items():
         common_dates = f_df.index.intersection(close.index).intersection(eligible.index).sort_values()
         common_assets = f_df.columns.intersection(close.columns).intersection(eligible.columns)
         if len(common_dates) == 0 or len(common_assets) == 0:
-            priorities.append((0.0, name))
+            no_overlap_names.add(name)
+            priorities.append((float("-inf"), name))
             raw_pvals[name] = 1.0
             continue
         f_al = f_df.reindex(index=common_dates, columns=common_assets)
@@ -957,19 +959,45 @@ def audit_factor_batch(
 
     for name in ordered_names:
         cand_dir = directions.get(name, global_dir) if directions else global_dir
-        res = audit_factor_admission(
-            name,
-            candidates[name],
-            close,
-            eligible=eligible,
-            existing_library=active_library if active_library else None,
-            primary_horizon=primary_horizon,
-            entry_shift=entry_shift,
-            min_cross_section=min_cross_section,
-            max_library_corr=max_library_corr,
-            direction=cand_dir,
-            **audit_kwargs,
-        )
+        if name in no_overlap_names:
+            eff_d: Literal[1, -1] = cand_dir if cand_dir is not None else 1
+            res = FactorAdmissionResult(
+                factor_name=name,
+                admitted=False,
+                route="REJECT",
+                gates=(
+                    AdmissionGateCheck(
+                        name="gate1_coverage",
+                        passed=False,
+                        metric_value=0.0,
+                        threshold=float(audit_kwargs.get("min_coverage", 0.70)),
+                        detail="no overlapping dates or assets with close/eligible",
+                    ),
+                ),
+                non_overlapping_icir=0.0,
+                first_half_ic=0.0,
+                second_half_ic=0.0,
+                half_life_days=0.0,
+                max_library_corr=0.0,
+                lifecycle_state="WATCHLIST",
+                effective_direction=eff_d,
+                non_overlapping_tstat=0.0,
+                non_overlapping_pvalue=1.0,
+            )
+        else:
+            res = audit_factor_admission(
+                name,
+                candidates[name],
+                close,
+                eligible=eligible,
+                existing_library=active_library if active_library else None,
+                primary_horizon=primary_horizon,
+                entry_shift=entry_shift,
+                min_cross_section=min_cross_section,
+                max_library_corr=max_library_corr,
+                direction=cand_dir,
+                **audit_kwargs,
+            )
 
         # Deduplicate GATE_ONLY and ENTRY_OVERLAY against previously admitted peers
         peer_lib = (

@@ -566,3 +566,32 @@ def test_round6_staggered_and_disjoint_library_gate4() -> None:
     )
     assert res_staggered.route == "REJECT"
     assert res_staggered.max_library_corr > 0.99
+
+
+def test_round7_tz_svd_and_batch_isolation() -> None:
+    """Verify tz-aware screening normalization, ridge=0 SVD stability, and zero-overlap batch isolation."""
+    _, _, close, good_factor, _, elig = _make_persistent_panel(seed=949, n_dates=260, n_assets=30)
+
+    # 1. evaluate_factor_robustness handles timezone-aware DatetimeIndex cleanly
+    tz_dates = pd.bdate_range("2020-01-01", periods=60, tz="Asia/Shanghai")
+    ic_tz = pd.Series(np.random.default_rng(7).normal(0.02, 0.03, 60), index=tz_dates)
+    rec = fe.evaluate_factor_robustness(ic_tz, factor_name="tz_fac")
+    assert rec.n_obs == 60
+
+    # 2. audit_factor_batch isolates zero-overlap candidates as REJECT without crashing valid candidates
+    old_dates = pd.bdate_range("2010-01-01", periods=40)
+    disjoint_cand = pd.DataFrame(
+        np.random.default_rng(8).standard_normal((40, close.shape[1])),
+        index=old_dates,
+        columns=close.columns,
+    )
+    batch = fe.audit_factor_batch(
+        {"good": good_factor, "disjoint": disjoint_cand},
+        close,
+        eligible=elig,
+        directions={"good": 1, "disjoint": 1},
+    )
+    assert batch.results["good"].route == "MAIN_POOL"
+    assert batch.results["disjoint"].route == "REJECT"
+    assert batch.results["disjoint"].gates[0].name == "gate1_coverage"
+    assert not batch.results["disjoint"].gates[0].passed

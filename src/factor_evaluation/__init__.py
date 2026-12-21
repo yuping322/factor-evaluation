@@ -4,11 +4,13 @@ from __future__ import annotations
 
 from factor_evaluation.admission import (
     AdmissionGateCheck,
+    BatchAdmissionResult,
     FactorAdmissionResult,
     FactorLifecycleState,
     FactorRouteDecision,
     LifecycleStatusResult,
     audit_factor_admission,
+    audit_factor_batch,
     evaluate_factor_lifecycle,
 )
 from factor_evaluation.attribution import (
@@ -60,6 +62,13 @@ from factor_evaluation.results import (
     PortfolioParameters,
     PortfolioResult,
 )
+from factor_evaluation.screening import (
+    FactorScreenRecord,
+    ScreeningConfig,
+    apply_screening_gates,
+    cluster_and_deduplicate,
+    evaluate_factor_robustness,
+)
 from factor_evaluation.slices import (
     SliceComparisonResult,
     SliceEvaluationResult,
@@ -88,6 +97,7 @@ __all__ = [
     "factor_crowding_metrics",
     "evaluate_factor_lifecycle",
     "audit_factor_admission",
+    "audit_factor_batch",
     "signal_quality",
     "discrete_half_life",
     "evaluate_horizons",
@@ -121,5 +131,11 @@ __all__ = [
     "FactorRouteDecision",
     "LifecycleStatusResult",
     "AdmissionGateCheck",
+    "BatchAdmissionResult",
     "FactorAdmissionResult",
+    "ScreeningConfig",
+    "FactorScreenRecord",
+    "evaluate_factor_robustness",
+    "apply_screening_gates",
+    "cluster_and_deduplicate",
 ]
