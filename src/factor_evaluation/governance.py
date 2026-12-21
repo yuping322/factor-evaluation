@@ -302,10 +302,16 @@ def parameter_plateau_check(
     min_sharpe_floor: float = 0.30,
 ) -> ParameterPlateauResult:
     """Verify performance stability across +/-30% parameter perturbations."""
+    if not math.isfinite(max_sharpe_cv) or max_sharpe_cv < 0.0:
+        raise ValueError(f"max_sharpe_cv must be finite and >= 0, got {max_sharpe_cv!r}")
+    if not math.isfinite(min_sharpe_floor):
+        raise ValueError(f"min_sharpe_floor must be finite, got {min_sharpe_floor!r}")
     sh = np.asarray(variant_sharpes, dtype=np.float64)
     cg = np.asarray(variant_cagrs, dtype=np.float64)
     if sh.size == 0 or sh.size != cg.size:
         raise ValueError("variant_sharpes and variant_cagrs must be non-empty and same length")
+    if not (np.all(np.isfinite(sh)) and np.all(np.isfinite(cg))):
+        raise ValueError("variant_sharpes and variant_cagrs must contain only finite values")
 
     sh_med = float(np.median(sh))
     sh_mean = float(np.mean(sh))

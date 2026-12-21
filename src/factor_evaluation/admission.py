@@ -12,10 +12,12 @@ from typing import Any, Literal
 import numpy as np
 import pandas as pd
 
+from factor_evaluation._validate import validate_wide_frame_axes
 from factor_evaluation.orthogonality import factor_correlation_matrix
 from factor_evaluation.performance import summarize_portfolios
 from factor_evaluation.portfolios import factor_portfolios
 from factor_evaluation.research import adjust_pvalues, discrete_half_life, signal_quality
+from factor_evaluation.statistics import _vectorized_masked_corr
 
 FactorLifecycleState = Literal["ACTIVE", "WATCHLIST", "DORMANT", "RETIRED"]
 FactorRouteDecision = Literal["MAIN_POOL", "GATE_ONLY", "ENTRY_OVERLAY", "REJECT"]
@@ -207,16 +209,22 @@ def _daily_rank_ic(
     *,
     min_cross_section: int = 10,
 ) -> pd.Series:
-    """Compute daily Spearman Rank IC strictly on the jointly valid cross-section."""
-    joint_mask = eligible & factor.notna() & fwd_ret.notna()
-    valid_counts = joint_mask.sum(axis=1)
-    keep_rows = valid_counts >= min_cross_section
+    """Compute daily Spearman Rank IC via canonical statistics._vectorized_masked_corr."""
+    f_arr = factor.to_numpy(dtype=np.float64, copy=False)
+    r_arr = fwd_ret.to_numpy(dtype=np.float64, copy=False)
+    e_arr = eligible.to_numpy(dtype=bool, copy=False)
+    joint_mask = e_arr & np.isfinite(f_arr) & np.isfinite(r_arr)
+    keep_rows = joint_mask.sum(axis=1) >= min_cross_section
     if not bool(keep_rows.any()):
         return pd.Series(dtype=np.float64)
 
-    f_masked = factor.loc[keep_rows].where(joint_mask.loc[keep_rows])
-    r_masked = fwd_ret.loc[keep_rows].where(joint_mask.loc[keep_rows])
-    return f_masked.rank(axis=1).corrwith(r_masked.rank(axis=1), axis=1).dropna()
+    corrs = _vectorized_masked_corr(
+        f_arr[keep_rows],
+        r_arr[keep_rows],
+        joint_mask[keep_rows],
+        method="rank",
+    )
+    return pd.Series(corrs, index=factor.index[keep_rows], dtype=np.float64).dropna()
 
 
 def _phase_averaged_non_overlapping_stats(
@@ -513,6 +521,13 @@ def audit_factor_admission(
     if min_gate_short_avoidance < 0.0:
         raise ValueError(f"min_gate_short_avoidance must be >= 0, got {min_gate_short_avoidance}")
 
+    validate_wide_frame_axes(factor, "factor")
+    validate_wide_frame_axes(close, "close")
+    validate_wide_frame_axes(eligible, "eligible")
+    if existing_library is not None:
+        for lib_name, lib_df in existing_library.items():
+            validate_wide_frame_axes(lib_df, f"existing_library[{lib_name!r}]")
+
     common_dates = factor.index.intersection(close.index).intersection(eligible.index).sort_values()
     common_assets = factor.columns.intersection(close.columns).intersection(eligible.columns)
     if len(common_dates) == 0 or len(common_assets) == 0:
@@ -548,11 +563,13 @@ def audit_factor_admission(
         detail=f"mean coverage={mean_cov:.3f} (min {min_coverage:.2f})",
     )
 
-    # Entry-aligned close price for tradable forward returns (close[t + entry_shift])
+    # Entry-aligned close price (un-ffilled so suspended stocks cannot be entered)
+    # and mark-to-market exit close (ffilled, aligned with Gate 6 suspension handling).
     c_entry = c_al.shift(-entry_shift) if entry_shift > 0 else c_al
+    c_exit = c_al.ffill()
 
     # Gate 2: All-phase non-overlapping primary_horizon Rank ICIR + half-split sign consistency
-    fwd_primary = c_al.shift(-(entry_shift + primary_horizon)) / c_entry - 1.0
+    fwd_primary = c_exit.shift(-(entry_shift + primary_horizon)) / c_entry - 1.0
     daily_ic = _daily_rank_ic(f_al, fwd_primary, e_al, min_cross_section=min_cross_section)
     no_icir, first_ic, second_ic, no_tstat, no_pval = _phase_averaged_non_overlapping_stats(
         daily_ic, primary_horizon
@@ -582,7 +599,7 @@ def audit_factor_admission(
     )
 
     # Gate 3: Delayed 1-day IC decay curve & half-life (strictly aligned to entry_shift & effective_direction)
-    daily_ret_1d = c_al.shift(-(entry_shift + 1)) / c_entry - 1.0
+    daily_ret_1d = c_exit.shift(-(entry_shift + 1)) / c_entry - 1.0
     lag_grid = sorted(set((1,) + tuple(horizons) + (primary_horizon,)))
     delayed_ics: dict[int, float] = {}
     for lag in lag_grid:
@@ -594,7 +611,7 @@ def audit_factor_admission(
 
     # Short-horizon all-phase non-overlapping ICIR + half-split sign consistency for ENTRY_OVERLAY
     short_h = min(horizons)
-    fwd_short = c_al.shift(-(entry_shift + short_h)) / c_entry - 1.0
+    fwd_short = c_exit.shift(-(entry_shift + short_h)) / c_entry - 1.0
     short_daily_ic = _daily_rank_ic(f_al, fwd_short, e_al, min_cross_section=min_cross_section)
     raw_short_icir, s_first, s_second, _, _ = _phase_averaged_non_overlapping_stats(
         short_daily_ic, short_h
@@ -855,12 +872,21 @@ def audit_factor_batch(
             rejected=(),
         )
 
+    validate_wide_frame_axes(close, "close")
+    validate_wide_frame_axes(eligible, "eligible")
+    for cand_name, cand_df in candidates.items():
+        validate_wide_frame_axes(cand_df, f"candidates[{cand_name!r}]")
+    if existing_library is not None:
+        for lib_name, lib_df in existing_library.items():
+            validate_wide_frame_axes(lib_df, f"existing_library[{lib_name!r}]")
+
     global_dir: Literal[1, -1] | None = audit_kwargs.pop("direction", None)
 
     # 1. Pre-score all-phase non-overlapping ICIR to establish deterministic greedy priority
     close_pos = close.where(close > 0.0)
     c_entry = close_pos.shift(-entry_shift) if entry_shift > 0 else close_pos
-    fwd_primary = close_pos.shift(-(entry_shift + primary_horizon)) / c_entry - 1.0
+    c_exit = close_pos.ffill()
+    fwd_primary = c_exit.shift(-(entry_shift + primary_horizon)) / c_entry - 1.0
     priorities: list[tuple[float, str]] = []
     raw_pvals: dict[str, float | None] = {}
 

@@ -6,6 +6,7 @@ All cross-sectional operations operate strictly date-by-date (zero lookahead).
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 import numpy as np
@@ -62,6 +63,17 @@ def _align_factor_dict(
     """Align factor DataFrames and optional eligibility mask onto common (dates, assets)."""
     if not factors:
         raise ValueError("factors dictionary must be non-empty")
+
+    for name, df in factors.items():
+        if not df.index.is_unique:
+            raise ValueError(f"Factor {name!r} index must not contain duplicate labels")
+        if not df.columns.is_unique:
+            raise ValueError(f"Factor {name!r} columns must not contain duplicate labels")
+    if eligible is not None:
+        if not eligible.index.is_unique:
+            raise ValueError("eligible index must not contain duplicate labels")
+        if not eligible.columns.is_unique:
+            raise ValueError("eligible columns must not contain duplicate labels")
 
     names = list(factors.keys())
     common_dates = factors[names[0]].index
@@ -459,7 +471,12 @@ def cluster_capped_weights(
     if missing:
         raise ValueError(f"Factors missing from cluster_map: {missing}")
 
-    raw = {k: max(0.0, float(v)) for k, v in factor_weights.items()}
+    raw: dict[str, float] = {}
+    for k, v in factor_weights.items():
+        fv = float(v)
+        if not math.isfinite(fv) or fv < 0.0:
+            raise ValueError(f"factor_weights[{k!r}] must be finite and non-negative, got {v!r}")
+        raw[k] = fv
     total = sum(raw.values())
     if total <= 1e-12:
         n = len(raw)

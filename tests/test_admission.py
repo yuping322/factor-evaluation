@@ -415,3 +415,50 @@ def test_framework_level_hygiene_invariants() -> None:
         fe.pure_factor_returns(good_factor.iloc[1:], close.pct_change(fill_method=None).iloc[1:], ridge=-1.0)
     with pytest.raises(ValueError, match="periods_per_year"):
         fe.deflated_sharpe_ratio(close.pct_change(fill_method=None).iloc[1:, 0], num_trials=10, periods_per_year=0)
+
+
+def test_round3_framework_invariants() -> None:
+    """Verify canonical axis validation, vectorized rank-IC/exit alignment, and finite weight/plateau guards."""
+    import math
+
+    import pytest
+
+    _, _, close, good_factor, _, elig = _make_persistent_panel(seed=919, n_dates=260, n_assets=30)
+
+    # 1. Duplicate dates rejected cleanly by canonical validate_wide_frame_axes
+    dup_factor = pd.concat([good_factor, good_factor.iloc[:1]])
+    with pytest.raises(ValueError, match="duplicate"):
+        fe.audit_factor_admission("dup_single", dup_factor, close, eligible=elig)
+    with pytest.raises(ValueError, match="duplicate"):
+        fe.audit_factor_batch({"dup_batch": dup_factor}, close, eligible=elig)
+    with pytest.raises(ValueError, match="duplicate"):
+        fe.factor_correlation_matrix({"a": good_factor, "b": dup_factor})
+
+    # 2. Scale, sign-flip, and column-permutation invariance under vectorized _daily_rank_ic
+    base = fe.audit_factor_admission("base", good_factor, close, eligible=elig, direction=1)
+    scaled = fe.audit_factor_admission("scaled", good_factor * 1234.5 + 99.0, close, eligible=elig, direction=1)
+    flipped = fe.audit_factor_admission("flipped", -good_factor, close, eligible=elig, direction=-1)
+    perm_cols = list(reversed(close.columns))
+    permed = fe.audit_factor_admission(
+        "permed", good_factor[perm_cols], close[perm_cols], eligible=elig[perm_cols], direction=1
+    )
+    assert base.route == scaled.route == flipped.route == permed.route == "MAIN_POOL"
+    assert math.isclose(base.non_overlapping_icir, scaled.non_overlapping_icir, rel_tol=1e-9)
+    assert math.isclose(base.non_overlapping_icir, -flipped.non_overlapping_icir, rel_tol=1e-9)
+    assert math.isclose(base.non_overlapping_icir, permed.non_overlapping_icir, rel_tol=1e-9)
+    assert math.isclose(base.top_group_cagr, scaled.top_group_cagr, rel_tol=1e-9)
+    assert math.isclose(base.top_group_cagr, flipped.top_group_cagr, rel_tol=1e-9)
+    assert math.isclose(base.top_group_cagr, permed.top_group_cagr, rel_tol=1e-9)
+
+    # 3. cluster_capped_weights rejects NaN, inf, and negative weights instead of redistributing them
+    for bad_w in ({"a": float("nan"), "b": 0.5}, {"a": float("inf"), "b": 0.5}, {"a": -0.1, "b": 0.5}):
+        with pytest.raises(ValueError, match="finite and non-negative"):
+            fe.cluster_capped_weights(bad_w, {"a": "c1", "b": "c2"}, max_cluster_weight=0.6)
+
+    # 4. parameter_plateau_check rejects NaN / inf variant metrics and negative max_sharpe_cv
+    with pytest.raises(ValueError, match="finite"):
+        fe.parameter_plateau_check([0.5, float("nan"), 0.7], [0.1, 0.2, 0.3])
+    with pytest.raises(ValueError, match="finite"):
+        fe.parameter_plateau_check([0.5, 0.6, 0.7], [0.1, float("inf"), 0.3])
+    with pytest.raises(ValueError, match="max_sharpe_cv"):
+        fe.parameter_plateau_check([0.5, 0.6], [0.1, 0.2], max_sharpe_cv=-0.1)
