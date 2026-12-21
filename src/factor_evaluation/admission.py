@@ -12,7 +12,9 @@ from typing import Any, Literal
 import numpy as np
 import pandas as pd
 
+from factor_evaluation._groups import average_rank_times_two
 from factor_evaluation._validate import (
+    validate_and_reindex_eligible,
     validate_and_sort_time_series,
     validate_float,
     validate_int,
@@ -20,9 +22,11 @@ from factor_evaluation._validate import (
     validate_sign,
     validate_wide_frame_axes,
 )
+from factor_evaluation.hygiene import signal_quality
+from factor_evaluation.overfit import adjust_pvalues
 from factor_evaluation.performance import summarize_portfolios
 from factor_evaluation.portfolios import factor_portfolios
-from factor_evaluation.research import adjust_pvalues, discrete_half_life, signal_quality
+from factor_evaluation.research import discrete_half_life
 from factor_evaluation.statistics import _vectorized_masked_corr
 
 FactorLifecycleState = Literal["ACTIVE", "WATCHLIST", "DORMANT", "RETIRED"]
@@ -99,6 +103,7 @@ def evaluate_factor_lifecycle(
     min_ir: float = 0.25,
     periods_per_month: int = 21,
     horizon: int = 1,
+    settle_lag: int = 0,
 ) -> LifecycleStatusResult:
     """Evaluate a factor's causal rolling OOS lifecycle state.
 
@@ -107,34 +112,25 @@ def evaluate_factor_lifecycle(
     ic_series : pd.Series
         Daily (or periodic) IC series oriented in the factor's active direction.
     horizon : int, default 1
-        Forward-return horizon (in observation steps) of ``ic_series``. When
-        ``ic_series`` contains overlapping ``horizon``-step forward-return ICs,
-        annualization scales by ``sqrt(12 * periods_per_month / horizon)`` so
-        overlapping observations do not inflate IR by ``sqrt(horizon)``.
-
-    Rules (evaluated strictly on past observations up to each date):
-    - ``ACTIVE``: trailing ``watchlist_months`` window has mean IC > ``min_ic`` and
-      annualized IR >= ``min_ir``.
-    - ``WATCHLIST``: trailing ``watchlist_months`` fails threshold, but trailing
-      ``retire_months`` has not yet failed continuously.
-    - ``DORMANT``: trailing ``watchlist_months`` IC <= ``min_ic`` while 24m IR < ``min_ir``,
-      weight reduced toward zero without hard deletion.
-    - ``RETIRED``: trailing ``retire_months`` (24m) window fails AND trailing
-      ``watchlist_months`` also fails.
+        Forward-return horizon (in observation steps) of ``ic_series``.
+    settle_lag : int, default 0
+        Causal shift applied before computing rolling statistics so unsettled
+        forward-return ICs cannot leak into the lifecycle state. Set
+        ``settle_lag=entry_shift + horizon`` when passing freshly computed
+        forward-looking ICs (``audit_factor_admission`` sets this automatically).
     """
     watchlist_months = validate_int(watchlist_months, "watchlist_months", min_value=1)
     retire_months = validate_int(retire_months, "retire_months", min_value=watchlist_months + 1)
     periods_per_month = validate_int(periods_per_month, "periods_per_month", min_value=1)
     horizon = validate_int(horizon, "horizon", min_value=1)
+    settle_lag = validate_int(settle_lag, "settle_lag", min_value=0)
     min_ic = validate_float(min_ic, "min_ic")
     min_ir = validate_float(min_ir, "min_ir")
 
     ic_sorted = validate_and_sort_time_series(ic_series, "ic_series")
-    clean = (
-        ic_sorted.astype(np.float64)
-        .replace([np.inf, -np.inf], np.nan)
-        .dropna()
-    )
+    if settle_lag > 0:
+        ic_sorted = ic_sorted.shift(settle_lag)
+    clean = ic_sorted.astype(np.float64).replace([np.inf, -np.inf], np.nan).dropna()
     if len(clean) == 0:
         empty_hist = pd.Series(dtype=object, name="lifecycle_state")
         return LifecycleStatusResult(
@@ -184,8 +180,9 @@ def evaluate_factor_lifecycle(
         ok12 = (m12 > min_ic) and (ir12 >= min_ir)
         ok24 = (m24 > min_ic) and (ir24 >= min_ir)
 
+        # Never promote to ACTIVE before a full watchlist_months window has elapsed.
         if idx + 1 < w12:
-            state: FactorLifecycleState = "ACTIVE" if m12 > min_ic else "WATCHLIST"
+            state: FactorLifecycleState = "WATCHLIST"
         elif ok12:
             state = "ACTIVE"
         elif has_24 and not ok24:
@@ -256,12 +253,7 @@ def _max_pairwise_spearman_corr(
     *,
     min_cross_section: int = 10,
 ) -> float:
-    """Compute max abs time-averaged cross-sectional Spearman corr against each library factor.
-
-    Evaluates each ``(candidate, lib_factor)`` pair over its own full overlapping
-    ``(dates, assets)`` intersection so staggered or disjoint library histories neither
-    crash nor silently truncate overlap against longer-lived factors.
-    """
+    """Compute max abs time-averaged cross-sectional Spearman corr against each library factor."""
     max_corr = 0.0
     for lib_df in library.values():
         c_dates = candidate.index.intersection(lib_df.index).intersection(eligible.index).sort_values()
@@ -270,7 +262,8 @@ def _max_pairwise_spearman_corr(
             continue
         f_sub = candidate.reindex(index=c_dates, columns=c_assets)
         l_sub = lib_df.reindex(index=c_dates, columns=c_assets)
-        e_sub = eligible.reindex(index=c_dates, columns=c_assets, fill_value=False).astype(bool)
+        e_arr = validate_and_reindex_eligible(eligible, c_dates, c_assets, "eligible")
+        e_sub = pd.DataFrame(e_arr, index=c_dates, columns=c_assets)
         daily_corr = _daily_rank_ic(f_sub, l_sub, e_sub, min_cross_section=min_cross_section)
         if len(daily_corr) > 0:
             mean_abs = abs(float(daily_corr.mean()))
@@ -283,13 +276,7 @@ def _phase_averaged_non_overlapping_stats(
     daily_ic: pd.Series,
     horizon: int,
 ) -> tuple[float, float, float, float, float]:
-    """Compute start-date-invariant non-overlapping stats across all ``horizon`` phases.
-
-    Returns ``(median_icir, median_h1_ic, median_h2_ic, median_tstat, two_sided_pvalue)``.
-    Each phase ``p in 0..horizon-1`` is a strictly non-overlapping trajectory
-    ``daily_ic.iloc[p::horizon]``; taking the median across all valid phases
-    eliminates calendar start-date luck without introducing overlapping-sample bias.
-    """
+    """Compute start-date-invariant non-overlapping stats across all ``horizon`` phases."""
     n_total = len(daily_ic)
     if n_total < 4 * horizon and n_total < 4:
         return 0.0, 0.0, 0.0, 0.0, 1.0
@@ -311,6 +298,12 @@ def _phase_averaged_non_overlapping_stats(
         if sd > 1e-12:
             icir_p = (mu / sd) * ann_factor
             t_p = (mu / sd) * math.sqrt(float(m))
+        elif mu > 1e-12:
+            icir_p = math.inf
+            t_p = math.inf
+        elif mu < -1e-12:
+            icir_p = -math.inf
+            t_p = -math.inf
         else:
             icir_p = 0.0
             t_p = 0.0
@@ -327,7 +320,7 @@ def _phase_averaged_non_overlapping_stats(
     med_h1 = float(np.median(h1s))
     med_h2 = float(np.median(h2s))
     med_t = float(np.median(tstats))
-    p_val = float(math.erfc(abs(med_t) / math.sqrt(2.0)))
+    p_val = 0.0 if math.isinf(med_t) else float(math.erfc(abs(med_t) / math.sqrt(2.0)))
     return med_icir, med_h1, med_h2, med_t, p_val
 
 
@@ -337,13 +330,13 @@ def _spearman_monotonicity(values: np.ndarray) -> float:
     if arr.size < 2 or not np.all(np.isfinite(arr)):
         return float("nan")
     ranks_x = np.arange(1, arr.size + 1, dtype=np.float64)
-    ranks_y = pd.Series(arr).rank(method="average").to_numpy(dtype=np.float64)
+    ranks_y = average_rank_times_two(arr).astype(np.float64) * 0.5
     dx = ranks_x - ranks_x.mean()
     dy = ranks_y - ranks_y.mean()
     denom = float(np.sqrt(np.sum(dx * dx) * np.sum(dy * dy)))
     if denom <= 1e-15:
         return 0.0
-    return float(np.sum(dx * dy) / denom)
+    return float(np.clip(np.sum(dx * dy) / denom, -1.0, 1.0))
 
 
 def _compute_robust_half_life(
@@ -351,13 +344,7 @@ def _compute_robust_half_life(
     *,
     direction: Literal[1, -1],
 ) -> float:
-    """Compute half-life in ``direction``, handling delayed-onset slow signals safely.
-
-    If ``lag=1`` has positive oriented IC, delegates directly to ``discrete_half_life``.
-    If ``lag=1`` is noisy (``<= 0``) while later lags are positive (typical for slow
-    20d price-volume / fundamental factors), measures decay from the peak positive lag
-    instead of falsely collapsing half-life to ``0.0``.
-    """
+    """Compute half-life delegating to ``research.discrete_half_life(allow_delayed_onset=True)``."""
     lags = sorted(delayed_ics.keys())
     if not lags:
         return 0.0
@@ -366,33 +353,50 @@ def _compute_robust_half_life(
         delayed_ics,
         direction=direction,
         allow_interpolation=True,
+        allow_delayed_onset=True,
     )
     if hl_res.half_life is not None and np.isfinite(hl_res.half_life):
         return float(hl_res.half_life)
     if hl_res.reason == "NOT_REACHED":
         return float(max(lags))
-
-    if hl_res.reason == "NO_POSITIVE_START":
-        adj = [float(direction) * float(delayed_ics[lag]) for lag in lags]
-        finite_pairs = [(lag, val) for lag, val in zip(lags, adj, strict=True) if np.isfinite(val)]
-        if not finite_pairs:
-            return 0.0
-        peak_idx = int(np.argmax([val for _, val in finite_pairs]))
-        peak_lag, peak_val = finite_pairs[peak_idx]
-        if peak_val <= 0.0:
-            return 0.0
-        threshold = 0.5 * peak_val
-        prev_lag, prev_val = peak_lag, peak_val
-        for lag, val in finite_pairs[peak_idx + 1 :]:
-            if val <= threshold:
-                if lag - prev_lag > 1 and prev_val > val:
-                    frac = (prev_val - threshold) / (prev_val - val)
-                    return float(prev_lag + frac * (lag - prev_lag))
-                return float(lag)
-            prev_lag, prev_val = lag, val
-        return float(max(lags))
-
     return 0.0
+
+
+def _build_mtm_returns(close: pd.DataFrame) -> pd.DataFrame:
+    """Build daily returns that ffill ONLY internal suspensions, never persistent zero prices.
+
+    If a stock's price drops to ``<= 0`` permanently (no later strictly positive quote),
+    the transition day records ``-1.0`` and subsequent zero/NaN rows remain ``NaN`` rather
+    than being silently turned into ``0%`` returns via blind ``where(close > 0).ffill()``.
+    """
+    arr = close.to_numpy(dtype=np.float64, copy=True)
+    n_rows, n_cols = arr.shape
+    ret = np.full((n_rows, n_cols), np.nan, dtype=np.float64)
+    for j in range(n_cols):
+        col = arr[:, j]
+        pos_idx = np.flatnonzero(np.isfinite(col) & (col > 0.0))
+        if pos_idx.size == 0:
+            continue
+        last_pos = int(pos_idx[-1])
+        prev_price = math.nan
+        terminal_recorded = False
+        for i in range(int(pos_idx[0]), n_rows):
+            v = col[i]
+            if np.isfinite(v) and v > 0.0:
+                if math.isfinite(prev_price):
+                    ret[i, j] = v / prev_price - 1.0
+                prev_price = v
+            elif i < last_pos:
+                # Internal suspension (strictly positive quote appears later) -> 0% MTM return.
+                if math.isfinite(prev_price):
+                    ret[i, j] = 0.0
+            else:
+                # After the last positive quote: persistent <= 0 records a single -100% loss.
+                if not terminal_recorded and np.isfinite(v) and v <= 0.0 and math.isfinite(prev_price):
+                    ret[i, j] = -1.0
+                    terminal_recorded = True
+                # Remaining trailing rows stay NaN.
+    return pd.DataFrame(ret, index=close.index, columns=close.columns)
 
 
 def _evaluate_long_only_gate(
@@ -408,18 +412,8 @@ def _evaluate_long_only_gate(
     sell_cost_bps: float,
     periods_per_year: int = 252,
 ) -> tuple[float, float, float, float, float, tuple[float, ...]]:
-    """Run canonical net-of-cost quantile portfolios and extract long-only diagnostics.
-
-    Uses ``close.ffill()`` strictly for held-position daily mark-to-market returns
-    (0% during suspensions, full jump on resumption) so a single suspended stock
-    does not terminate an entire quintile portfolio via ``MISSING_HELD_RETURN``,
-    while leaving ``eligible`` completely untouched on rebalance days.
-
-    Returns ``(top_cagr, top_active_excess, bottom_active_excess, ls_spread,
-    monotonicity, group_cagrs)``.
-    """
-    close_mtm = close.where(close > 0.0).ffill()
-    asset_returns = close_mtm.pct_change(fill_method=None)
+    """Run canonical net-of-cost quantile portfolios and extract long-only diagnostics."""
+    asset_returns = _build_mtm_returns(close)
     valid_dates = asset_returns.index[1:]
     if len(valid_dates) < max(20, primary_horizon + entry_shift + 2):
         nan = float("nan")
@@ -427,8 +421,9 @@ def _evaluate_long_only_gate(
 
     f_sub = factor_oriented.reindex(index=valid_dates)
     r_sub = asset_returns.reindex(index=valid_dates)
-    # Never allow a stock with NaN return on day t (pre-IPO) to be selected
-    e_sub = eligible.reindex(index=valid_dates, fill_value=False).astype(bool) & r_sub.notna()
+    e_raw = validate_and_reindex_eligible(eligible, valid_dates, close.columns, "eligible")
+    close_pos = close.reindex(index=valid_dates) > 0.0
+    e_sub = pd.DataFrame(e_raw, index=valid_dates, columns=close.columns) & r_sub.notna() & close_pos.fillna(False)
     bench = r_sub.where(e_sub).mean(axis=1).fillna(0.0)
     decision_dates = pd.DatetimeIndex(valid_dates[::rebalance_every])
     if len(decision_dates) < 2:
@@ -584,15 +579,24 @@ def audit_factor_admission(
     if len(common_dates) == 0 or len(common_assets) == 0:
         raise ValueError("No overlapping dates or assets across factor, close, and eligible")
 
-    e_al = eligible.reindex(index=common_dates, columns=common_assets, fill_value=False).astype(bool)
-    f_al = factor.reindex(index=common_dates, columns=common_assets).where(e_al)
-    c_al = close.reindex(index=common_dates, columns=common_assets).where(
-        close.reindex(index=common_dates, columns=common_assets) > 0.0
-    )
+    # Compute forward returns on the FULL close calendar BEFORE intersecting with factor/eligible (#32).
+    close_pos_full = close.where(close > 0.0)
+    c_entry_full = close_pos_full.shift(-entry_shift) if entry_shift > 0 else close_pos_full
+    # Only fill internal suspensions (not persistent zeros) when computing exit prices.
+    c_exit_full = close_pos_full.ffill()
+    last_pos_mask = close_pos_full.notna().iloc[::-1].cummax().iloc[::-1]
+    c_exit_full = c_exit_full.where(last_pos_mask)
+    fwd_primary_full = c_exit_full.shift(-(entry_shift + primary_horizon)) / c_entry_full - 1.0
+    daily_ret_1d_full = c_exit_full.shift(-(entry_shift + 1)) / c_entry_full - 1.0
+    short_h = min(horizons)
+    fwd_short_full = c_exit_full.shift(-(entry_shift + short_h)) / c_entry_full - 1.0
 
-    # Trim leading rolling-warmup dates before the factor's first valid cross-section
-    # so natural warmup NaNs (e.g. 60d/120d rolling factors) neither distort Gate 1
-    # coverage nor force Gate 6 portfolios to sit in cash during warmup.
+    e_arr_al = validate_and_reindex_eligible(eligible, common_dates, common_assets, "eligible")
+    e_al = pd.DataFrame(e_arr_al, index=common_dates, columns=common_assets)
+    f_al = factor.reindex(index=common_dates, columns=common_assets).where(e_al)
+    c_al = close.reindex(index=common_dates, columns=common_assets)
+
+    # Trim leading rolling-warmup dates before the factor's first valid cross-section.
     valid_per_day = (e_al & f_al.notna()).sum(axis=1)
     first_valid_mask = valid_per_day >= min_cross_section
     if bool(first_valid_mask.any()):
@@ -601,6 +605,10 @@ def audit_factor_admission(
             f_al = f_al.iloc[first_valid_pos:]
             c_al = c_al.iloc[first_valid_pos:]
             e_al = e_al.iloc[first_valid_pos:]
+
+    active_dates = f_al.index
+    fwd_primary = fwd_primary_full.reindex(index=active_dates, columns=common_assets)
+    fwd_short = fwd_short_full.reindex(index=active_dates, columns=common_assets)
 
     # Gate 1: Coverage
     sq = signal_quality(f_al, eligible=e_al)
@@ -614,27 +622,26 @@ def audit_factor_admission(
         detail=f"mean coverage={mean_cov:.3f} (min {min_coverage:.2f})",
     )
 
-    # Entry-aligned close price (un-ffilled so suspended stocks cannot be entered)
-    # and mark-to-market exit close (ffilled, aligned with Gate 6 suspension handling).
-    c_entry = c_al.shift(-entry_shift) if entry_shift > 0 else c_al
-    c_exit = c_al.ffill()
-
     # Gate 2: All-phase non-overlapping primary_horizon Rank ICIR + half-split sign consistency
-    fwd_primary = c_exit.shift(-(entry_shift + primary_horizon)) / c_entry - 1.0
     daily_ic = _daily_rank_ic(f_al, fwd_primary, e_al, min_cross_section=min_cross_section)
     no_icir, first_ic, second_ic, no_tstat, no_pval = _phase_averaged_non_overlapping_stats(
         daily_ic, primary_horizon
     )
     same_sign = bool((first_ic * second_ic) > 0.0)
 
-    effective_direction: Literal[1, -1] = (
-        direction if direction is not None else (1 if no_icir >= 0.0 else -1)
-    )
+    if direction is not None:
+        effective_direction: Literal[1, -1] = direction
+    elif no_icir != 0.0 and not math.isnan(no_icir):
+        effective_direction = 1 if no_icir > 0.0 else -1
+    else:
+        mid_ic = 0.5 * (first_ic + second_ic)
+        effective_direction = 1 if (not math.isfinite(mid_ic) or mid_ic >= 0.0) else -1
+
     signed_no_icir = float(no_icir * float(effective_direction))
-    dir_consistent = (
-        True
-        if direction is None
-        else bool((first_ic * float(direction) > 0.0) and (second_ic * float(direction) > 0.0))
+    # Always verify half-splits match effective_direction (including inferred direction, #30).
+    dir_consistent = bool(
+        (first_ic * float(effective_direction) > 0.0)
+        and (second_ic * float(effective_direction) > 0.0)
     )
     g2_pass = bool(signed_no_icir >= min_icir and same_sign and dir_consistent)
     g2 = AdmissionGateCheck(
@@ -650,33 +657,26 @@ def audit_factor_admission(
     )
 
     # Gate 3: Delayed 1-day IC decay curve & half-life (strictly aligned to entry_shift & effective_direction)
-    daily_ret_1d = c_exit.shift(-(entry_shift + 1)) / c_entry - 1.0
     lag_grid = sorted(set((1,) + tuple(horizons) + (primary_horizon,)))
     delayed_ics: dict[int, float] = {}
     for lag in lag_grid:
-        shifted_ret = daily_ret_1d.shift(-(lag - 1)) if lag > 1 else daily_ret_1d
+        shifted_ret_full = daily_ret_1d_full.shift(-(lag - 1)) if lag > 1 else daily_ret_1d_full
+        shifted_ret = shifted_ret_full.reindex(index=active_dates, columns=common_assets)
         ic_l = _daily_rank_ic(f_al, shifted_ret, e_al, min_cross_section=min_cross_section)
         delayed_ics[lag] = float(ic_l.mean()) if len(ic_l) > 0 else 0.0
 
     hl_days = _compute_robust_half_life(delayed_ics, direction=effective_direction)
 
     # Short-horizon all-phase non-overlapping ICIR + half-split sign consistency for ENTRY_OVERLAY
-    short_h = min(horizons)
-    fwd_short = c_exit.shift(-(entry_shift + short_h)) / c_entry - 1.0
     short_daily_ic = _daily_rank_ic(f_al, fwd_short, e_al, min_cross_section=min_cross_section)
     raw_short_icir, s_first, s_second, _, _ = _phase_averaged_non_overlapping_stats(
         short_daily_ic, short_h
     )
-    short_icir = (
-        float(raw_short_icir * float(direction))
-        if direction is not None
-        else abs(raw_short_icir)
-    )
+    short_icir = float(raw_short_icir * float(effective_direction))
     short_same_sign = bool((s_first * s_second) > 0.0)
-    short_dir_consistent = (
-        True
-        if direction is None
-        else bool((s_first * float(direction) > 0.0) and (s_second * float(direction) > 0.0))
+    short_dir_consistent = bool(
+        (s_first * float(effective_direction) > 0.0)
+        and (s_second * float(effective_direction) > 0.0)
     )
 
     g3_pass = bool(hl_days >= min_half_life_days)
@@ -723,12 +723,13 @@ def audit_factor_admission(
         ),
     )
 
-    # Gate 5: Horizon-adjusted lifecycle health (oriented by effective_direction)
+    # Gate 5: Horizon-adjusted & causally settled lifecycle health (oriented by effective_direction)
     oriented_ic = daily_ic * float(effective_direction)
     lc = evaluate_factor_lifecycle(
         oriented_ic,
         periods_per_month=periods_per_month,
         horizon=primary_horizon,
+        settle_lag=entry_shift + primary_horizon,
     )
     g5_pass = lc.current_state != "RETIRED"
     g5 = AdmissionGateCheck(
@@ -935,6 +936,8 @@ def audit_factor_batch(
     close_pos = close.where(close > 0.0)
     c_entry = close_pos.shift(-entry_shift) if entry_shift > 0 else close_pos
     c_exit = close_pos.ffill()
+    last_pos_mask = close_pos.notna().iloc[::-1].cummax().iloc[::-1]
+    c_exit = c_exit.where(last_pos_mask)
     fwd_primary = c_exit.shift(-(entry_shift + primary_horizon)) / c_entry - 1.0
     priorities: list[tuple[float, str]] = []
     raw_pvals: dict[str, float | None] = {}
@@ -950,7 +953,8 @@ def audit_factor_batch(
             continue
         f_al = f_df.reindex(index=common_dates, columns=common_assets)
         r_al = fwd_primary.reindex(index=common_dates, columns=common_assets)
-        e_al = eligible.reindex(index=common_dates, columns=common_assets, fill_value=False).astype(bool)
+        e_arr = validate_and_reindex_eligible(eligible, common_dates, common_assets, "eligible")
+        e_al = pd.DataFrame(e_arr, index=common_dates, columns=common_assets)
         daily_ic = _daily_rank_ic(f_al, r_al, e_al, min_cross_section=min_cross_section)
         med_icir, _, _, _, p_val = _phase_averaged_non_overlapping_stats(daily_ic, primary_horizon)
         cand_dir = directions.get(name, global_dir) if directions else global_dir

@@ -8,10 +8,33 @@ values, never on forward returns or column ordering.
 
 from __future__ import annotations
 
+import math
+
 import numpy as np
 import pandas as pd
 
 STD_TOL: float = 1e-15
+
+
+def is_constant_1d(values: np.ndarray) -> bool:
+    """Return True if a 1D finite array is empty, exact-constant, or numerically constant.
+
+    Uses the scale-invariant tolerance ``STD_TOL * max(1.0, |mean|)`` consistent
+    with ``evaluate``'s ``CONSTANT_INPUT`` check.
+    """
+    arr = np.asarray(values, dtype=np.float64)
+    if arr.size == 0:
+        return True
+    v_min = float(np.min(arr))
+    v_max = float(np.max(arr))
+    if v_min == v_max:
+        return True
+    mean = float(np.mean(arr))
+    pop_std = float(np.std(arr, ddof=0))
+    if not math.isfinite(pop_std):
+        raise FloatingPointError("Non-finite standard deviation during constant-input check.")
+    tol = STD_TOL * max(1.0, abs(mean))
+    return pop_std <= tol
 
 
 def average_rank_times_two(values: np.ndarray) -> np.ndarray:
@@ -45,6 +68,27 @@ def average_rank_times_two(values: np.ndarray) -> np.ndarray:
     r2 = np.empty(n, dtype=np.int64)
     r2[order] = sorted_r2
     return r2
+
+
+def spearman_1d(a: np.ndarray, b: np.ndarray) -> float:
+    """Exact Spearman correlation on 1D finite arrays using average ranks."""
+    arr_a = np.asarray(a, dtype=np.float64)
+    arr_b = np.asarray(b, dtype=np.float64)
+    if arr_a.size < 2 or arr_b.size != arr_a.size:
+        return math.nan
+    if not (np.all(np.isfinite(arr_a)) and np.all(np.isfinite(arr_b))):
+        return math.nan
+    if is_constant_1d(arr_a) or is_constant_1d(arr_b):
+        return math.nan
+    ra = average_rank_times_two(arr_a).astype(np.float64) * 0.5
+    rb = average_rank_times_two(arr_b).astype(np.float64) * 0.5
+    da = ra - float(np.mean(ra))
+    db = rb - float(np.mean(rb))
+    denom = math.sqrt(float(np.dot(da, da) * np.dot(db, db)))
+    if denom <= 0.0:
+        return math.nan
+    corr = float(np.dot(da, db) / denom)
+    return max(-1.0, min(1.0, corr))
 
 
 def average_rank_times_two_2d(
@@ -144,7 +188,7 @@ def assign_cross_section_groups(
     if not np.isfinite(pop_std):
         ctx = f" on {date_label}" if date_label else ""
         raise FloatingPointError(f"Non-finite factor standard deviation during grouping{ctx}.")
-    if pop_std < STD_TOL:
+    if is_constant_1d(member_vals):
         return labels, "CONSTANT_INPUT"
 
     r2 = average_rank_times_two(member_vals)
@@ -179,15 +223,17 @@ def assign_cross_section_groups_batch(
 
     has_enough = n_m >= groups
 
-    if pop_std_precomputed is not None:
-        pop_std = pop_std_precomputed
-    else:
-        with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
-            safe_n = np.where(has_enough, n_m, 1)
-            f_sum = np.where(members, factor_arr, 0.0).sum(axis=1)
-            f_mean = np.where(has_enough, f_sum / safe_n, 0.0)
+    with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+        safe_n = np.where(has_enough, n_m, 1)
+        f_sum = np.where(members, factor_arr, 0.0).sum(axis=1)
+        f_mean = np.where(has_enough, f_sum / safe_n, 0.0)
+        if pop_std_precomputed is not None:
+            pop_std = pop_std_precomputed
+        else:
             diff = np.where(members, factor_arr - f_mean[:, None], 0.0)
             pop_std = np.sqrt(np.where(has_enough, (diff * diff).sum(axis=1) / safe_n, 0.0))
+        f_min = np.where(members, factor_arr, np.inf).min(axis=1)
+        f_max = np.where(members, factor_arr, -np.inf).max(axis=1)
 
     bad_std = has_enough & ~np.isfinite(pop_std)
     if np.any(bad_std):
@@ -195,7 +241,8 @@ def assign_cross_section_groups_batch(
         ctx = f" on {dates[first_bad].date().isoformat()}" if dates is not None else ""
         raise FloatingPointError(f"Non-finite factor standard deviation during grouping{ctx}.")
 
-    is_const = has_enough & (pop_std < STD_TOL)
+    f_tol = STD_TOL * np.maximum(1.0, np.abs(f_mean))
+    is_const = has_enough & ((pop_std <= f_tol) | (f_min == f_max))
     ok_rows = has_enough & ~is_const
 
     for i in np.flatnonzero(~ok_rows):

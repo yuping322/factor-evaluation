@@ -362,12 +362,12 @@ def test_cross_module_adversarial_edge_cases() -> None:
     with pytest.raises(ValueError, match="horizons"):
         fe.audit_factor_admission("empty_h", good_factor, close, eligible=elig, horizons=())
 
-    # 4. pure_factor_returns with collinear styles and ridge=0.0 falls back to lstsq without LinAlgError
+    # 4. pure_factor_returns with collinear styles and ridge=0.0 flags unidentifiable slope (NaN, no LinAlgError)
     ret = close.pct_change(fill_method=None).iloc[1:]
     f_sub = good_factor.iloc[1:]
     pfr = fe.pure_factor_returns(f_sub, ret, {"s1": f_sub, "s2": f_sub * 2.0}, ridge=0.0)
-    assert pfr.n_dates > 0
-    assert np.isfinite(pfr.pure_sharpe)
+    assert pfr.n_dates == 0
+    assert pfr.pure_returns.isna().all()
 
     # 5. apply_screening_gates rejects duplicate factor names
     ic_s = pd.Series(np.random.default_rng(1).normal(0.02, 0.03, len(close)), index=close.index)

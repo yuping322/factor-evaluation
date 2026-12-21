@@ -12,6 +12,7 @@ import pandas as pd
 from quant_core.evaluation import newey_west_tstat
 
 from factor_evaluation._inference import _has_internal_gap, _newey_west_variance
+from factor_evaluation._math import student_t_two_sided_pvalue
 from factor_evaluation._validate import (
     validate_aligned_axes,
     validate_date_index,
@@ -21,7 +22,7 @@ from factor_evaluation._validate import (
     validate_real_numeric_dtype,
     validate_wide_frame_axes,
 )
-from factor_evaluation.research import adjust_pvalues
+from factor_evaluation.overfit import adjust_pvalues
 from factor_evaluation.results import EvaluationResult
 from factor_evaluation.statistics import evaluate
 
@@ -111,7 +112,7 @@ def compare_slices(
                 reason="ZERO_VARIANCE",
             )
         common_mask = aligned["a"].notna().to_numpy() & aligned["b"].notna().to_numpy()
-        if v_lags > 0 and _has_internal_gap(common_mask):
+        if _has_internal_gap(common_mask):
             return SliceComparisonResult(
                 slice_a=slice_a,
                 slice_b=slice_b,
@@ -157,7 +158,7 @@ def compare_slices(
             reason=None,
         )
 
-    # Welch two-sample test for disjoint regime slices
+    # Welch two-sample test for disjoint regime slices (Welch-Satterthwaite Student-t df)
     xa = ic_a.dropna().to_numpy(dtype=np.float64)
     xb = ic_b.dropna().to_numpy(dtype=np.float64)
     n_min = int(min(xa.size, xb.size))
@@ -173,7 +174,10 @@ def compare_slices(
             reason="INSUFFICIENT_SLICE_DATES",
         )
     mean_diff = float(xa.mean() - xb.mean())
-    se = math.sqrt(float(xa.var(ddof=1)) / xa.size + float(xb.var(ddof=1)) / xb.size)
+    va = float(xa.var(ddof=1)) / xa.size
+    vb = float(xb.var(ddof=1)) / xb.size
+    var_sum = va + vb
+    se = math.sqrt(var_sum)
     if se <= 1e-15:
         return SliceComparisonResult(
             slice_a=slice_a,
@@ -185,8 +189,10 @@ def compare_slices(
             p_value=math.nan,
             reason="ZERO_VARIANCE",
         )
+    denom_df = (va * va) / float(xa.size - 1) + (vb * vb) / float(xb.size - 1)
+    df_w = (var_sum * var_sum) / denom_df if denom_df > 0.0 else float(xa.size + xb.size - 2)
     t_w = mean_diff / se
-    p_w = math.erfc(abs(t_w) / math.sqrt(2.0))
+    p_w = student_t_two_sided_pvalue(t_w, df_w)
     return SliceComparisonResult(
         slice_a=slice_a,
         slice_b=slice_b,
@@ -317,6 +323,8 @@ def dynamic_effectiveness_gate(
     window: int = 12,
     min_periods: int = 6,
     lag: int = 1,
+    entry_shift: int = 0,
+    horizon: int = 1,
     threshold: float = 0.0,
     default_active: bool = True,
 ) -> pd.Series:
@@ -324,8 +332,7 @@ def dynamic_effectiveness_gate(
 
     Activates a sleeve on date ``t`` only when its strictly realized trailing IC
     over ``[t - lag - window + 1, t - lag]`` exceeds ``threshold``. Enforces
-    ``lag >= 1`` (callers with ``horizon > 1`` or ``entry_shift > 0`` must set
-    ``lag >= entry_shift + horizon`` so unsettled forward returns cannot leak).
+    ``lag >= entry_shift + horizon`` so unsettled forward returns cannot leak.
     """
     if not isinstance(ic_series, pd.Series):
         raise TypeError("Parameter 'ic_series' must be a pandas Series.")
@@ -333,7 +340,15 @@ def dynamic_effectiveness_gate(
     validate_real_numeric_dtype(ic_series.dtype, "ic_series")
     v_win = validate_int(window, "window", min_value=1)
     v_min = validate_int(min_periods, "min_periods", min_value=1)
+    v_entry = validate_int(entry_shift, "entry_shift", min_value=0)
+    v_horizon = validate_int(horizon, "horizon", min_value=1)
     v_lag = validate_int(lag, "lag", min_value=1)
+    min_causal_lag = v_entry + v_horizon
+    if v_lag < min_causal_lag:
+        raise ValueError(
+            f"Parameter 'lag' ({v_lag}) must be >= entry_shift + horizon ({min_causal_lag}) "
+            "to prevent unsettled forward-return leakage."
+        )
     v_thresh = validate_float(threshold, "threshold")
     if v_min > v_win:
         raise ValueError(f"min_periods ({v_min}) cannot exceed window ({v_win}).")
@@ -348,10 +363,36 @@ def dynamic_effectiveness_gate(
     return gate
 
 
+def dynamic_effectiveness_gate_from_result(
+    eval_result: EvaluationResult,
+    *,
+    window: int = 12,
+    min_periods: int = 6,
+    lag: int | None = None,
+    threshold: float = 0.0,
+    default_active: bool = True,
+) -> pd.Series:
+    """Build a strictly causal effectiveness gate directly from an ``EvaluationResult``."""
+    entry_shift = eval_result.parameters.entry_shift
+    horizon = eval_result.parameters.horizon
+    eff_lag = entry_shift + horizon if lag is None else lag
+    return dynamic_effectiveness_gate(
+        eval_result.daily["ic"],
+        window=window,
+        min_periods=min_periods,
+        lag=eff_lag,
+        entry_shift=entry_shift,
+        horizon=horizon,
+        threshold=threshold,
+        default_active=default_active,
+    )
+
+
 __all__ = [
     "SliceComparisonResult",
     "SliceEvaluationResult",
     "compare_slices",
     "evaluate_slices",
     "dynamic_effectiveness_gate",
+    "dynamic_effectiveness_gate_from_result",
 ]

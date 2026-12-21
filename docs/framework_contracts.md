@@ -39,4 +39,17 @@ python docs/examples/acceptance.py --reference
 python docs/examples/acceptance.py --package
 ```
 
-运行时依赖严格限定为 `numpy`、`pandas`、`quant-core`，禁止在 `src/factor_evaluation/` 中引入 `scipy`、`matplotlib`、`plotly` 或 `statsmodels`。
+运行依赖严格限定为 `numpy`、`pandas`、`quant-core>=1.0.1,<1.1`，禁止在 `src/factor_evaluation/` 中引入 `scipy`、`matplotlib`、`plotly` 或 `statsmodels`（精确 Student-t 与正态分布分位数由内部 `_math.py` 提供）。
+
+## 五、五层架构与废弃迁移（v1.1 加固）
+
+| 层级 | 模块 | 职责 |
+| :--- | :--- | :--- |
+| L0 底座 | `_math`, `_validate`, `_groups`, `_inference`, `_settlement`, `results` | 零 SciPy 数学、统一校验（含 `datetime64[ns]` 边界与 `eligible` 禁 `NaN`）、唯一分组/相关函数 |
+| L1 数据体检 | `hygiene` | `signal_quality`, `diagnose_lead_lag`, `audit_pit_truncation`, `audit_return_panel`, `detect_zero_inflation`, `diagnose_scale_exposure` |
+| L2 统计与组合 | `statistics`, `slices`, `portfolios`, `performance` | `evaluate`, `long_short_attribution`, 切片比较（Student-t Welch）, 可选真实约束组合、基准归因与反鬼影绩效 `summarize_portfolios_extended` |
+| L3 研究诊断 | `research`, `orthogonality`, `attribution` | 多期限半衰期（支持 `NON_FINITE_IC` 与 `allow_delayed_onset`）、中性化审计、`purged_oos_split`、正交去重、尾部崩盘相关、纯因子归因与拥挤度 |
+| L4/L5 反过拟合与准入 | `overfit`, `governance` (compat facade), `screening`, `admission` | DSR/PBO/Bootstrap/Placebo/零 RNG 移位安慰剂/FDR、发现集锁定初筛、6 门硬准入与因果结算生命周期 |
+
+- **已弃用并迁出至 `alpha-governor`**：`governance.shrunk_ir_weights` 与 `orthogonality.cluster_capped_weights` 仅保留兼容壳并发出 `DeprecationWarning`，正式实现位于 `alpha_governor.allocator.weights`。
+

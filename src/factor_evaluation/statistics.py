@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+from dataclasses import dataclass
 from typing import Literal
 
 import numpy as np
@@ -19,6 +21,7 @@ from factor_evaluation._validate import (
     validate_int,
     validate_method,
     validate_numeric_frame,
+    validate_sign,
     validate_wide_frame_axes,
 )
 from factor_evaluation.results import (
@@ -482,3 +485,104 @@ def evaluate(
         by_group=by_group,
         summary=summary,
     )
+
+
+@dataclass(frozen=True, slots=True)
+class LongShortAttributionResult:
+    """Decomposition of long-short factor spread into long-leg and short-leg excess vs midpoint."""
+
+    long_mean: float
+    short_mean: float
+    midpoint_mean: float
+    spread_mean: float
+    long_excess: float
+    short_excess: float
+    long_share: float
+    short_share: float
+    n_dates: int
+    direction: Literal[1, -1]
+
+
+def long_short_attribution(
+    eval_result: EvaluationResult,
+    *,
+    direction: Literal[1, -1] = 1,
+) -> LongShortAttributionResult:
+    """Decompose an ``EvaluationResult``'s end-group spread into long-leg vs short-leg contributions.
+
+    For ``direction=1``, the long leg is group ``G`` and the short leg is group ``1``.
+    For ``direction=-1``, the long leg is group ``1`` and the short leg is group ``G``.
+    Excess is measured against the equal-weight cross-sectional group mean (midpoint of
+    all valid groups on each date where all groups are present, or average of end groups
+    if interior groups are missing).
+    """
+    v_dir = validate_sign(direction, "direction")
+    groups = eval_result.parameters.groups
+    bg_reset = eval_result.by_group["mean_return"].reset_index()
+    bg = bg_reset.pivot_table(
+        index="date", columns="group", values="mean_return", aggfunc="first", dropna=False
+    )
+    long_g = groups if v_dir == 1 else 1
+    short_g = 1 if v_dir == 1 else groups
+    if long_g not in bg.columns or short_g not in bg.columns:
+        return LongShortAttributionResult(
+            long_mean=math.nan,
+            short_mean=math.nan,
+            midpoint_mean=math.nan,
+            spread_mean=math.nan,
+            long_excess=math.nan,
+            short_excess=math.nan,
+            long_share=math.nan,
+            short_share=math.nan,
+            n_dates=0,
+            direction=v_dir,
+        )
+    valid = bg[long_g].notna() & bg[short_g].notna()
+    sub = bg.loc[valid]
+    n_dates = int(len(sub))
+    if n_dates == 0:
+        return LongShortAttributionResult(
+            long_mean=math.nan,
+            short_mean=math.nan,
+            midpoint_mean=math.nan,
+            spread_mean=math.nan,
+            long_excess=math.nan,
+            short_excess=math.nan,
+            long_share=math.nan,
+            short_share=math.nan,
+            n_dates=0,
+            direction=v_dir,
+        )
+    long_s = sub[long_g].to_numpy(dtype=np.float64)
+    short_s = sub[short_g].to_numpy(dtype=np.float64)
+    all_groups_ok = sub.notna().all(axis=1).to_numpy()
+    mid_all = sub.mean(axis=1).to_numpy(dtype=np.float64)
+    mid_ends = 0.5 * (long_s + short_s)
+    mid_s = np.where(all_groups_ok, mid_all, mid_ends)
+
+    long_mean = float(np.mean(long_s))
+    short_mean = float(np.mean(short_s))
+    mid_mean = float(np.mean(mid_s))
+    spread_mean = long_mean - short_mean
+    long_exc = long_mean - mid_mean
+    short_exc = mid_mean - short_mean
+    if abs(spread_mean) > STD_TOL:
+        long_share = float(long_exc / spread_mean)
+        short_share = float(short_exc / spread_mean)
+    else:
+        long_share = math.nan
+        short_share = math.nan
+
+    return LongShortAttributionResult(
+        long_mean=long_mean,
+        short_mean=short_mean,
+        midpoint_mean=mid_mean,
+        spread_mean=spread_mean,
+        long_excess=long_exc,
+        short_excess=short_exc,
+        long_share=long_share,
+        short_share=short_share,
+        n_dates=n_dates,
+        direction=v_dir,
+    )
+
