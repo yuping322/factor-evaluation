@@ -70,6 +70,7 @@ class ZeroInflationResult:
     n_dates: int
     flagged: bool
     threshold: float
+    pooled_zero_ratio: float = math.nan
 
 
 @dataclass(frozen=True, slots=True)
@@ -83,8 +84,14 @@ class ScaleExposureResult:
     threshold: float
 
 
-def signal_quality(factor: pd.DataFrame, *, eligible: pd.DataFrame) -> pd.DataFrame:
+def signal_quality(
+    factor: pd.DataFrame,
+    *,
+    eligible: pd.DataFrame,
+    min_cross_section: int = 2,
+) -> pd.DataFrame:
     """Compute per-date signal coverage, uniqueness, and cross-sectional persistence."""
+    v_min_cs = validate_int(min_cross_section, "min_cross_section", min_value=2)
     dates, _ = validate_wide_frame_axes(factor, "factor")
     validate_wide_frame_axes(eligible, "eligible")
     validate_aligned_axes(factor, eligible, "factor", "eligible")
@@ -121,7 +128,8 @@ def signal_quality(factor: pd.DataFrame, *, eligible: pd.DataFrame) -> pd.DataFr
                 cur_b = f_arr[i, both]
                 prev_b = f_arr[i - 1, both]
                 unchanged[i] = float(np.mean(cur_b == prev_b))
-                autocorr[i] = spearman_1d(prev_b, cur_b)
+                if nb >= v_min_cs:
+                    autocorr[i] = spearman_1d(prev_b, cur_b)
 
     return pd.DataFrame(
         {
@@ -251,11 +259,17 @@ def audit_pit_truncation(
     na_a = np.isnan(a)
     na_b = np.isnan(b)
     nan_mismatch = na_a != na_b
-    both_fin = (~na_a) & (~na_b)
-    diff = np.where(both_fin, np.abs(a - b), 0.0)
-    changed = nan_mismatch | (both_fin & (diff > v_atol))
+    fin_a = np.isfinite(a)
+    fin_b = np.isfinite(b)
+    both_fin = fin_a & fin_b
+    inf_equal = np.isinf(a) & np.isinf(b) & (np.sign(a) == np.sign(b))
+    inf_mismatch = (np.isinf(a) | np.isinf(b)) & (~inf_equal) & (~nan_mismatch)
+    diff = np.zeros(a.shape, dtype=np.float64)
+    if np.any(both_fin):
+        diff[both_fin] = np.abs(a[both_fin] - b[both_fin])
+    changed = nan_mismatch | inf_mismatch | (both_fin & (diff > v_atol))
     max_diff = float(np.max(diff)) if np.any(both_fin) else 0.0
-    if np.any(nan_mismatch):
+    if np.any(nan_mismatch) or np.any(inf_mismatch):
         max_diff = math.inf
     n_changed = int(changed.sum())
     return PitTruncationAuditResult(
@@ -333,21 +347,27 @@ def detect_zero_inflation(
 
     zero_ratios: list[float] = []
     tie_ratios: list[float] = []
+    total_zeros = 0
+    total_finite = 0
     for i in range(f_arr.shape[0]):
         mask = e_arr[i] & np.isfinite(f_arr[i])
         n = int(mask.sum())
         if n < v_min:
             continue
         vals = f_arr[i, mask]
-        zero_ratios.append(float(np.mean(vals == 0.0)))
+        n_zeros = int(np.sum(vals == 0.0))
+        total_zeros += n_zeros
+        total_finite += n
+        zero_ratios.append(float(n_zeros / n))
         _, counts = np.unique(vals, return_counts=True)
         tie_ratios.append(float(np.max(counts) / n))
 
     if not zero_ratios:
-        return ZeroInflationResult(math.nan, math.nan, math.nan, 0, False, v_thr)
+        return ZeroInflationResult(math.nan, math.nan, math.nan, 0, False, v_thr, math.nan)
     mean_z = float(np.mean(zero_ratios))
     max_z = float(np.max(zero_ratios))
     mean_t = float(np.mean(tie_ratios))
+    pooled_z = float(total_zeros / total_finite) if total_finite > 0 else math.nan
     return ZeroInflationResult(
         mean_zero_ratio=mean_z,
         max_zero_ratio=max_z,
@@ -355,6 +375,7 @@ def detect_zero_inflation(
         n_dates=len(zero_ratios),
         flagged=bool(mean_z >= v_thr or mean_t >= v_thr),
         threshold=v_thr,
+        pooled_zero_ratio=pooled_z,
     )
 
 

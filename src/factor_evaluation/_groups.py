@@ -268,3 +268,48 @@ def assign_cross_section_groups_batch(
         labels[ok_idx] = np.where(m_ok, g_ids, 0)
 
     return labels, reasons
+
+
+def masked_corr_2d(
+    x: np.ndarray,
+    y: np.ndarray,
+    mask: np.ndarray,
+    *,
+    method: str = "pearson",
+) -> np.ndarray:
+    """Vectorized scale-invariant Pearson or Spearman correlation on masked 2D panels.
+
+    Applies the exact same ``STD_TOL * max(1.0, |mean|)`` constant-input guard as
+    ``is_constant_1d`` on raw ``x`` and ``y`` before ranking or correlating, so:
+    - Large-offset floating-point dust (e.g. ``1e10 + 1e-5``) returns ``NaN``.
+    - Small-scale non-constant signals (e.g. ``1e-8``) return exact correlation.
+    """
+    n_p = mask.sum(axis=1, dtype=np.int64).astype(np.float64)
+    with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+        mx_raw = np.where(mask, x, 0.0).sum(axis=1) / n_p
+        my_raw = np.where(mask, y, 0.0).sum(axis=1) / n_p
+        dx_raw = np.where(mask, x - mx_raw[:, None], 0.0)
+        dy_raw = np.where(mask, y - my_raw[:, None], 0.0)
+        std_x = np.sqrt((dx_raw * dx_raw).sum(axis=1) / n_p)
+        std_y = np.sqrt((dy_raw * dy_raw).sum(axis=1) / n_p)
+        tol_x = STD_TOL * np.maximum(1.0, np.abs(mx_raw))
+        tol_y = STD_TOL * np.maximum(1.0, np.abs(my_raw))
+        non_const = (n_p >= 2.0) & (std_x > tol_x) & (std_y > tol_y)
+
+        if method == "rank":
+            rx, _, _ = average_rank_times_two_2d(x, mask)
+            ry, _, _ = average_rank_times_two_2d(y, mask)
+            xv = rx.astype(np.float64)
+            yv = ry.astype(np.float64)
+            mx = np.where(mask, xv, 0.0).sum(axis=1) / n_p
+            my = np.where(mask, yv, 0.0).sum(axis=1) / n_p
+            dx = np.where(mask, xv - mx[:, None], 0.0)
+            dy = np.where(mask, yv - my[:, None], 0.0)
+        else:
+            dx = dx_raw
+            dy = dy_raw
+
+        num = (dx * dy).sum(axis=1)
+        denom = np.sqrt((dx * dx).sum(axis=1)) * np.sqrt((dy * dy).sum(axis=1))
+        corr = np.where(non_const & (denom > 0.0), num / denom, np.nan)
+    return np.clip(corr, -1.0, 1.0)

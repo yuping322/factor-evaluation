@@ -39,6 +39,89 @@ from factor_evaluation.results import (
 _TERMINAL_REASONS: frozenset[str] = frozenset({"MISSING_HELD_RETURN", "INSOLVENT", "TERMINATED"})
 
 
+def _solve_constrained_weights(
+    raw_w: np.ndarray,
+    *,
+    lb: np.ndarray | None = None,
+    ub: np.ndarray | None = None,
+    industry_codes: np.ndarray | None = None,
+    max_industry_weight: float | None = None,
+) -> np.ndarray:
+    """Exact monotonic water-filling allocation subject to box and industry caps.
+
+    Simultaneously enforces:
+    - ``w >= lb`` (e.g., sell-blocked floor weights)
+    - ``w <= ub`` (e.g., buy-blocked ceilings and single-name ``max_weight``;
+      where ``lb > ub`` due to drifted sell-blocked holdings, ``lb`` takes precedence)
+    - ``sum_{i in c} w[i] <= max(max_industry_weight, sum_{i in c} lb[i])``
+    - ``sum(w) <= 1.0`` (residual stays in cash if constraints are infeasible at 1.0)
+    """
+    n = raw_w.size
+    desired = np.maximum(raw_w.astype(np.float64, copy=False), 0.0)
+    w = np.zeros(n, dtype=np.float64) if lb is None else np.maximum(lb.astype(np.float64, copy=True), 0.0)
+    if ub is None:
+        eff_ub = np.ones(n, dtype=np.float64)
+    else:
+        eff_ub = np.maximum(ub.astype(np.float64, copy=False), w)
+
+    rem = max(0.0, 1.0 - float(w.sum()))
+    if rem <= 1e-15 or not np.any(desired > 0.0):
+        return w
+
+    use_ind = max_industry_weight is not None and industry_codes is not None
+    if use_ind:
+        assert industry_codes is not None
+        assert max_industry_weight is not None
+        cats, inv = np.unique(industry_codes, return_inverse=True)
+        n_cats = cats.size
+    else:
+        inv = None
+        n_cats = 0
+
+    max_iters = n + n_cats + 4
+    for _ in range(max_iters):
+        if rem <= 1e-12:
+            break
+        asset_room = np.maximum(0.0, eff_ub - w)
+        elig = (desired > 0.0) & (asset_room > 1e-12)
+        if use_ind:
+            assert inv is not None
+            assert max_industry_weight is not None
+            ind_w = np.bincount(inv, weights=w, minlength=n_cats)
+            ind_room = np.maximum(0.0, max_industry_weight - ind_w)
+            elig &= ind_room[inv] > 1e-12
+        if not np.any(elig):
+            break
+
+        d_elig = desired[elig]
+        d_sum = float(d_elig.sum())
+        if d_sum <= 0.0:
+            break
+
+        # Exact largest step alpha such that no asset cap, industry cap, or total budget is exceeded
+        alpha = rem / d_sum
+        asset_alpha = float(np.min(asset_room[elig] / d_elig))
+        if asset_alpha < alpha:
+            alpha = asset_alpha
+
+        if use_ind:
+            assert inv is not None
+            ind_d = np.bincount(inv[elig], weights=d_elig, minlength=n_cats)
+            active_cats = ind_d > 0.0
+            if np.any(active_cats):
+                ind_alpha = float(np.min(ind_room[active_cats] / ind_d[active_cats]))
+                if ind_alpha < alpha:
+                    alpha = ind_alpha
+
+        if alpha <= 0.0:
+            break
+        step = alpha * d_elig
+        w[elig] += step
+        rem = max(0.0, 1.0 - float(w.sum()))
+
+    return w
+
+
 def _project_capped_weights(
     raw_w: np.ndarray,
     *,
@@ -46,61 +129,21 @@ def _project_capped_weights(
     industry_codes: np.ndarray | None = None,
     max_industry_weight: float | None = None,
 ) -> np.ndarray:
-    """Iteratively cap single-name and/or industry weights onto the unit simplex."""
+    """Project non-negative weights onto the simplex with single-name and industry caps."""
     w = np.maximum(raw_w.astype(np.float64, copy=True), 0.0)
     total = float(w.sum())
     if total <= 0.0:
         return np.zeros_like(w)
-    w /= total
     if max_weight is None and max_industry_weight is None:
-        return w
-
-    # Iterative water-filling projection for single-name and industry caps
-    active_mask = w > 0.0
-    n_active = int(active_mask.sum())
-    if n_active == 0:
-        return np.zeros_like(w)
-
-    eff_max_w = max_weight
-    if eff_max_w is not None and n_active * eff_max_w < 1.0 - 1e-12:
-        # Infeasible single-name cap: stay under cap and hold residual cash.
-        out = np.where(active_mask, eff_max_w, 0.0)
-        return out
-
-    for _ in range(32):
-        changed = False
-        if max_industry_weight is not None and industry_codes is not None:
-            cats = np.unique(industry_codes[w > 0.0])
-            for c in cats:
-                cm = (industry_codes == c) & (w > 0.0)
-                cw = float(w[cm].sum())
-                if cw > max_industry_weight + 1e-12:
-                    w[cm] *= max_industry_weight / cw
-                    changed = True
-            excess = 1.0 - float(w.sum())
-            if excess > 1e-12:
-                # Redistribute to uncapped industries
-                uncapped = np.zeros_like(w, dtype=bool)
-                for c in cats:
-                    cm = (industry_codes == c) & (w > 0.0)
-                    if float(w[cm].sum()) < max_industry_weight - 1e-12:
-                        uncapped |= cm
-                usum = float(w[uncapped].sum())
-                if usum > 1e-12:
-                    w[uncapped] += excess * (w[uncapped] / usum)
-        if eff_max_w is not None:
-            over = w > eff_max_w + 1e-12
-            if np.any(over):
-                excess = float((w[over] - eff_max_w).sum())
-                w[over] = eff_max_w
-                under = (w > 0.0) & (~over) & (w < eff_max_w - 1e-12)
-                usum = float(w[under].sum())
-                if usum > 1e-12:
-                    w[under] += excess * (w[under] / usum)
-                changed = True
-        if not changed:
-            break
-    return w
+        return w / total
+    ub = np.full(w.size, max_weight, dtype=np.float64) if max_weight is not None else None
+    return _solve_constrained_weights(
+        w,
+        lb=None,
+        ub=ub,
+        industry_codes=industry_codes,
+        max_industry_weight=max_industry_weight,
+    )
 
 
 def _compute_target_weights(
@@ -124,23 +167,30 @@ def _compute_target_weights(
     eff_members = members_g.copy()
 
     # Apply sticky rank buffer: retain currently held assets slightly outside group boundary.
+    # Use tie-invariant dense/competition rank bounds so column permutation never alters results.
     if rank_buffer > 0 and np.any(a_pre > 0.0):
         valid_u = elig_row & np.isfinite(factor_row)
         u_idx = np.flatnonzero(valid_u)
         if u_idx.size > 0:
-            order = u_idx[np.argsort(factor_row[u_idx], kind="mergesort")]
-            ranks = np.empty(n_cols, dtype=np.int64)
-            ranks.fill(-1)
-            ranks[order] = np.arange(u_idx.size, dtype=np.int64)
-            grp_ranks = ranks[members_g]
-            if grp_ranks.size > 0:
-                lo_r = int(grp_ranks.min())
-                hi_r = int(grp_ranks.max())
+            vals_u = factor_row[u_idx]
+            sorted_vals = np.sort(vals_u)
+            # For each element: min_rank = count strictly smaller, max_rank = count <= minus 1
+            min_r = np.searchsorted(sorted_vals, vals_u, side="left")
+            max_r = np.searchsorted(sorted_vals, vals_u, side="right") - 1
+            lo_ranks = np.full(n_cols, -1, dtype=np.int64)
+            hi_ranks = np.full(n_cols, -1, dtype=np.int64)
+            lo_ranks[u_idx] = min_r
+            hi_ranks[u_idx] = max_r
+            grp_lo = lo_ranks[members_g & valid_u]
+            grp_hi = hi_ranks[members_g & valid_u]
+            if grp_lo.size > 0:
+                lo_bound = int(grp_lo.min()) - rank_buffer
+                hi_bound = int(grp_hi.max()) + rank_buffer
                 keep_buf = (
                     (a_pre > 0.0)
                     & valid_u
-                    & (ranks >= lo_r - rank_buffer)
-                    & (ranks <= hi_r + rank_buffer)
+                    & (hi_ranks >= lo_bound)
+                    & (lo_ranks <= hi_bound)
                 )
                 eff_members = eff_members | keep_buf
 
@@ -149,71 +199,36 @@ def _compute_target_weights(
         raw_w = np.where(eff_members, 1.0, 0.0)
     elif weighting == "cap":
         assert cap_row is not None
-        cv = np.where(eff_members & np.isfinite(cap_row) & (cap_row > 0.0), cap_row, 0.0)
-        raw_w = cv
+        raw_w = np.where(eff_members & np.isfinite(cap_row) & (cap_row > 0.0), cap_row, 0.0)
     elif weighting == "sqrt_cap":
         assert cap_row is not None
-        cv = np.where(eff_members & np.isfinite(cap_row) & (cap_row > 0.0), np.sqrt(cap_row), 0.0)
-        raw_w = cv
+        raw_w = np.where(eff_members & np.isfinite(cap_row) & (cap_row > 0.0), np.sqrt(cap_row), 0.0)
     else:
         raise ValueError(f"Unsupported weighting={weighting!r}.")
 
     prev_w = a_pre / v_pre if v_pre > 0.0 else np.zeros(n_cols, dtype=np.float64)
 
-    # Exclude buy-blocked names from NEW purchases (prev_w <= 0).
-    if buy_block_row is not None and v_pre > 0.0:
-        new_buy_blocked = buy_block_row & (prev_w <= 0.0)
-        raw_w = np.where(new_buy_blocked, 0.0, raw_w)
+    # Lower bounds: sell-blocked holdings cannot drop below current pre-trade weight.
+    lb: np.ndarray | None = None
+    if sell_block_row is not None and v_pre > 0.0:
+        lb = np.where(sell_block_row & (prev_w > 0.0), prev_w, 0.0)
 
-    target_w = _project_capped_weights(
+    # Upper bounds: combine single-name max_weight and buy_blocked ceilings.
+    ub = np.ones(n_cols, dtype=np.float64)
+    if max_weight is not None:
+        ub = np.minimum(ub, max_weight)
+    if buy_block_row is not None and v_pre > 0.0:
+        ub = np.where(buy_block_row, np.minimum(ub, prev_w), ub)
+        # Also zero out raw_w for buy-blocked assets not currently held
+        raw_w = np.where(buy_block_row & (prev_w <= 0.0), 0.0, raw_w)
+
+    return _solve_constrained_weights(
         raw_w,
-        max_weight=max_weight,
+        lb=lb,
+        ub=ub,
         industry_codes=ind_row,
         max_industry_weight=max_industry_weight,
     )
-
-    # Strengthen buy_blocked: also prevent increasing weight on existing buy-blocked holdings.
-    if buy_block_row is not None and v_pre > 0.0:
-        capped_buy = buy_block_row & (target_w > prev_w)
-        if np.any(capped_buy):
-            target_w = target_w.copy()
-            excess = float((target_w[capped_buy] - prev_w[capped_buy]).sum())
-            target_w[capped_buy] = prev_w[capped_buy]
-            free_buy = (~buy_block_row) & (target_w > 0.0)
-            fsum = float(target_w[free_buy].sum())
-            if fsum > 0.0 and excess > 0.0:
-                if max_weight is None:
-                    target_w[free_buy] += excess * (target_w[free_buy] / fsum)
-                else:
-                    # Respect max_weight during redistribution
-                    rem = excess
-                    for _ in range(16):
-                        room = np.where(free_buy, np.maximum(0.0, max_weight - target_w), 0.0)
-                        cand = room > 1e-12
-                        if not np.any(cand) or rem <= 1e-12:
-                            break
-                        base_s = float(target_w[cand].sum())
-                        add = np.minimum(room[cand], rem * (target_w[cand] / base_s))
-                        target_w[cand] += add
-                        rem -= float(add.sum())
-
-    # Enforce sell-blocked names: target weight cannot drop below current pre-trade weight.
-    if sell_block_row is not None and v_pre > 0.0:
-        floors = np.where(sell_block_row & (prev_w > 0.0), prev_w, 0.0)
-        locked = floors > target_w
-        if np.any(locked):
-            locked_sum = float(floors[locked].sum())
-            free = (~locked) & (target_w > 0.0)
-            target_w = target_w.copy()
-            target_w[locked] = floors[locked]
-            rem = max(0.0, 1.0 - locked_sum)
-            fsum = float(target_w[free].sum())
-            if fsum > 0.0:
-                target_w[free] *= rem / fsum
-            else:
-                target_w[free] = 0.0
-    return target_w
-
 
 def factor_portfolios(
     factor: pd.DataFrame,
@@ -294,7 +309,9 @@ def factor_portfolios(
     ind_arr: np.ndarray | None = None
     if industry is not None:
         validate_aligned_axes(factor, industry, "factor", "industry")
-        ind_arr = industry.astype(object).fillna("__MISSING__").to_numpy(dtype=object)
+        raw_ind = industry.to_numpy(dtype=object, copy=False)
+        ind_missing = pd.isna(raw_ind)
+        ind_arr = np.where(ind_missing, "__MISSING__", raw_ind.astype(str))
 
     buy_blk_arr: np.ndarray | None = None
     if buy_blocked is not None:
@@ -530,11 +547,21 @@ def factor_portfolios(
                 n_sel = int(members_g.sum())
                 g_n_selected[pos_row] = n_sel
 
+                floors_val: np.ndarray | None = None
+                if sell_blk_arr is not None and v_pre > 0.0:
+                    sb_mask = sell_blk_arr[idx] & (a_pre > 0.0)
+                    if np.any(sb_mask):
+                        floors_val = np.where(sb_mask, a_pre, 0.0)
+
                 target_w = np.zeros(n_cols, dtype=np.float64)
                 if n_sel == 0:
                     g_reason[pos_row] = "NO_SELECTION"
+                    if floors_val is not None:
+                        target_w = floors_val / v_pre
                 elif n_sel < v_min_members:
                     g_reason[pos_row] = "BELOW_MIN_MEMBERS"
+                    if floors_val is not None:
+                        target_w = floors_val / v_pre
                 elif not use_custom_weights:
                     target_w[members_g] = 1.0 / n_sel
                 else:
@@ -555,7 +582,14 @@ def factor_portfolios(
                         elig_row=elig_arr[dec_pos_cur],
                     )
 
-                settled = solve_rebalance(a_pre, cash_prev, target_w, buy_rate, sell_rate)
+                settled = solve_rebalance(
+                    a_pre,
+                    cash_prev,
+                    target_w,
+                    buy_rate,
+                    sell_rate,
+                    min_post_values=floors_val,
+                )
                 z_val = settled.post_value_total
                 holdings[g_idx] = settled.post_values
                 held_counts[g_idx] = int((settled.post_values > 0.0).sum())

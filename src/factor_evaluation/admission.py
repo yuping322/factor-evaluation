@@ -14,6 +14,7 @@ import pandas as pd
 
 from factor_evaluation._groups import average_rank_times_two
 from factor_evaluation._validate import (
+    descending_score_key,
     validate_and_reindex_eligible,
     validate_and_sort_time_series,
     validate_float,
@@ -966,7 +967,7 @@ def audit_factor_batch(
         name
         for _, name in sorted(
             priorities,
-            key=lambda item: (-item[0] if math.isfinite(item[0]) else math.inf, item[1]),
+            key=lambda item: descending_score_key(item[0], item[1]),
         )
     ]
 

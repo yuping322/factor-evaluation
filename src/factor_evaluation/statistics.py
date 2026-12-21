@@ -13,6 +13,7 @@ from factor_evaluation._groups import (
     STD_TOL,
     assign_cross_section_groups_batch,
     average_rank_times_two_2d,
+    masked_corr_2d,
 )
 from factor_evaluation._inference import summarize_evaluation
 from factor_evaluation._validate import (
@@ -60,27 +61,8 @@ def _vectorized_masked_corr(
     mask: np.ndarray,
     method: Literal["rank", "pearson"],
 ) -> np.ndarray:
-    """Vectorized cross-sectional Pearson or Spearman correlation on masked 2D panels."""
-    if method == "rank":
-        rx, _, _ = average_rank_times_two_2d(x, mask)
-        ry, _, _ = average_rank_times_two_2d(y, mask)
-        xv = rx.astype(np.float64)
-        yv = ry.astype(np.float64)
-    else:
-        xv = x
-        yv = y
-
-    n_p = mask.sum(axis=1, dtype=np.int64).astype(np.float64)
-    with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
-        mx = np.where(mask, xv, 0.0).sum(axis=1) / n_p
-        my = np.where(mask, yv, 0.0).sum(axis=1) / n_p
-        dx = np.where(mask, xv - mx[:, None], 0.0)
-        dy = np.where(mask, yv - my[:, None], 0.0)
-        num = (dx * dy).sum(axis=1)
-        denom = np.sqrt((dx * dx).sum(axis=1)) * np.sqrt((dy * dy).sum(axis=1))
-        corr = np.where(denom > 0.0, num / denom, np.nan)
-    return np.clip(corr, -1.0, 1.0)
-
+    """Vectorized scale-invariant Pearson or Spearman correlation on masked 2D panels."""
+    return masked_corr_2d(x, y, mask, method=method)
 
 def evaluate(
     factor: pd.DataFrame,

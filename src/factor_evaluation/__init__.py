@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from factor_evaluation._groups import spearman_1d
 from factor_evaluation.admission import (
     AdmissionGateCheck,
     BatchAdmissionResult,
@@ -120,6 +121,7 @@ __all__ = [
     "dynamic_effectiveness_gate",
     "dynamic_effectiveness_gate_from_result",
     "signal_quality",
+    "spearman_1d",
     "diagnose_lead_lag",
     "audit_pit_truncation",
     "audit_return_panel",

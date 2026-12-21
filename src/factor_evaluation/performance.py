@@ -264,6 +264,11 @@ def summarize_portfolios_extended(
             active_periods_col[g_idx] = n_act
             active_ratio_col[g_idx] = float(n_act / n_obs)
 
+            path_reason_val = base.loc[g_num, "path_reason"]
+            if pd.notna(path_reason_val):
+                active_sharpe_reason[g_idx] = str(path_reason_val)
+                continue
+
             if len(gdf) >= n_obs + 1 and gdf["net_nav"].iloc[: n_obs + 1].notna().all():
                 u = np.empty(n_obs, dtype=np.float64)
                 net_nav = gdf["net_nav"].to_numpy(dtype=np.float64, copy=False)

@@ -224,14 +224,16 @@ def placebo_test(
         raise ValueError(
             "No valid placebo simulation returns across all trials (all-NaN asset_returns)."
         )
+    valid_cagr = null_cagrs[~np.isnan(null_cagrs)]
+    valid_sh = null_sharpes[~np.isnan(null_sharpes)]
     p_cagr = (
-        float((1 + int(np.sum(null_cagrs >= obs_cagr))) / (1 + n_trials))
-        if math.isfinite(obs_cagr) or np.any(np.isfinite(null_cagrs))
+        float((1 + int(np.sum(valid_cagr >= obs_cagr))) / (1 + int(valid_cagr.size)))
+        if not math.isnan(obs_cagr) and valid_cagr.size > 0
         else math.nan
     )
     p_sharpe = (
-        float((1 + int(np.sum(null_sharpes >= obs_sharpe))) / (1 + n_trials))
-        if math.isfinite(obs_sharpe) or np.any(np.isfinite(null_sharpes))
+        float((1 + int(np.sum(valid_sh >= obs_sharpe))) / (1 + int(valid_sh.size)))
+        if not math.isnan(obs_sharpe) and valid_sh.size > 0
         else math.nan
     )
 
@@ -256,36 +258,16 @@ def _fast_panel_ic_mean(
     min_cross_section: int,
     method: Literal["pearson", "rank"] = "pearson",
 ) -> float:
-    """Fast vectorized mean cross-sectional IC on pre-aligned 2D arrays."""
-    from factor_evaluation._groups import average_rank_times_two_2d
+    """Fast vectorized scale-invariant mean cross-sectional IC on pre-aligned 2D arrays."""
+    from factor_evaluation._groups import masked_corr_2d
 
     cnt = mask.sum(axis=1)
     good = cnt >= min_cross_section
     if not np.any(good):
         return math.nan
-    fm = f_arr[good]
-    rm = r_arr[good]
-    mm = mask[good]
-    if method == "rank":
-        xf, _, _ = average_rank_times_two_2d(fm, mm)
-        yr, _, _ = average_rank_times_two_2d(rm, mm)
-        x = xf.astype(np.float64)
-        y = yr.astype(np.float64)
-    else:
-        x = fm
-        y = rm
-    np_f = cnt[good].astype(np.float64)
-    with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
-        mx = np.where(mm, x, 0.0).sum(axis=1) / np_f
-        my = np.where(mm, y, 0.0).sum(axis=1) / np_f
-        dx = np.where(mm, x - mx[:, None], 0.0)
-        dy = np.where(mm, y - my[:, None], 0.0)
-        num = (dx * dy).sum(axis=1)
-        den = np.sqrt((dx * dx).sum(axis=1)) * np.sqrt((dy * dy).sum(axis=1))
-        ic = np.where(den > 1e-12, num / den, np.nan)
+    ic = masked_corr_2d(f_arr[good], r_arr[good], mask[good], method=method)
     fin = ic[np.isfinite(ic)]
     return float(fin.mean()) if fin.size > 0 else math.nan
-
 
 def _shift_placebo_summary(
     mode: Literal["circular_time", "cross_section_shift"],
@@ -313,7 +295,7 @@ def _shift_placebo_summary(
     ge_count = int(np.sum(np.abs(arr) >= abs(obs) - 1e-15))
     # Phipson-Smyth exact finite-sample permutation p-value
     p_val = float((1 + ge_count) / (1 + n_valid))
-    z_val = float((abs(obs) - null_mean) / null_std) if null_std > 1e-12 else math.nan
+    z_val = float((obs - null_mean) / null_std) if null_std > 1e-12 else math.nan
     return ShiftPlaceboResult(
         mode=mode,
         observed_score=obs,
@@ -336,6 +318,7 @@ def circular_shift_placebo(
     min_shift: int = 5,
     min_cross_section: int = 10,
     method: Literal["pearson", "rank"] = "pearson",
+    observed_override: float | None = None,
 ) -> ShiftPlaceboResult:
     """Zero-RNG circular time-shift placebo preserving factor & return autocorrelation."""
     v_shifts = validate_int(n_shifts, "n_shifts", min_value=1)
@@ -369,8 +352,12 @@ def circular_shift_placebo(
 
     f_fin = np.isfinite(f_arr)
     r_fin = np.isfinite(r_arr)
-    obs = _fast_panel_ic_mean(
-        f_arr, r_arr, e_arr & f_fin & r_fin, min_cross_section=v_min_cs, method=method
+    obs = (
+        float(observed_override)
+        if observed_override is not None
+        else _fast_panel_ic_mean(
+            f_arr, r_arr, e_arr & f_fin & r_fin, min_cross_section=v_min_cs, method=method
+        )
     )
 
     lo, hi = v_min_shift, t_len - v_min_shift
@@ -398,6 +385,7 @@ def cross_section_shift_placebo(
     n_shifts: int = 19,
     min_cross_section: int = 10,
     method: Literal["pearson", "rank"] = "pearson",
+    observed_override: float | None = None,
 ) -> ShiftPlaceboResult:
     """Zero-RNG circular cross-sectional asset-shift placebo preserving factor time structure."""
     v_shifts = validate_int(n_shifts, "n_shifts", min_value=1)
@@ -430,8 +418,12 @@ def cross_section_shift_placebo(
 
     f_fin = np.isfinite(f_arr)
     r_fin = np.isfinite(r_arr)
-    obs = _fast_panel_ic_mean(
-        f_arr, r_arr, e_arr & f_fin & r_fin, min_cross_section=v_min_cs, method=method
+    obs = (
+        float(observed_override)
+        if observed_override is not None
+        else _fast_panel_ic_mean(
+            f_arr, r_arr, e_arr & f_fin & r_fin, min_cross_section=v_min_cs, method=method
+        )
     )
 
     actual_n = min(v_shifts, n_assets - 1)

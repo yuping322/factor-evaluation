@@ -18,8 +18,10 @@ from factor_evaluation._groups import (
     STD_TOL,
     average_rank_times_two,
     is_constant_1d,
+    spearman_1d,
 )
 from factor_evaluation._validate import (
+    descending_score_key,
     validate_and_reindex_eligible,
     validate_float,
     validate_int,
@@ -136,6 +138,7 @@ def factor_correlation_matrix(
     method: str = "spearman",
     corr_threshold: float = 0.70,
     min_cross_section: int = 10,
+    abs_daily: bool = False,
 ) -> CrossSectionalCorrelationResult:
     """Compute time-averaged cross-sectional factor correlation matrix.
 
@@ -191,6 +194,8 @@ def factor_correlation_matrix(
                 else:
                     z_mat[i] = 0.0
             c_mat = np.clip(z_mat @ z_mat.T, -1.0, 1.0)
+            if abs_daily:
+                c_mat = np.abs(c_mat)
             pair_ok = np.outer(valid_row, valid_row)
             np.fill_diagonal(pair_ok, True)
             np.fill_diagonal(c_mat, 1.0)
@@ -201,9 +206,19 @@ def factor_correlation_matrix(
             continue
 
         date_used = False
+        if k == 1:
+            if int(np.sum(fin_mat[0])) >= min_cross_section:
+                xi = cube[t, 0, fin_mat[0]]
+                if method == "spearman":
+                    xi = _rank_row(xi)
+                if float(np.linalg.norm(_standardize_row(xi))) > 1e-12:
+                    corr_sum[0, 0] += 1.0
+                    corr_cnt[0, 0] += 1
+                    date_used = True
         for i in range(k):
-            corr_sum[i, i] += 1.0
-            corr_cnt[i, i] += 1
+            if k > 1:
+                corr_sum[i, i] += 1.0
+                corr_cnt[i, i] += 1
             xi_all = cube[t, i]
             fi = fin_mat[i]
             for j in range(i + 1, k):
@@ -221,6 +236,8 @@ def factor_correlation_matrix(
                 if denom <= 1e-12:
                     continue
                 r = float(np.clip(np.dot(zi, zj) / denom, -1.0, 1.0))
+                if abs_daily:
+                    r = abs(r)
                 corr_sum[i, j] += r
                 corr_sum[j, i] += r
                 corr_cnt[i, j] += 1
@@ -386,12 +403,10 @@ def _greedy_cluster_dedup(
 ) -> ClusterDeduplicationResult:
     """Shared greedy correlation-threshold deduplication used by both cross-section and IC modes."""
     if scores is not None:
-
-        def _score_key(n: str) -> tuple[float, str]:
-            val = float(scores.get(n, 0.0))
-            return (-val if np.isfinite(val) else float("inf"), n)
-
-        priority = sorted(names, key=_score_key)
+        priority = sorted(
+            names,
+            key=lambda n: descending_score_key(float(scores.get(n, 0.0)), n),
+        )
     else:
         priority = list(names)
 
@@ -467,7 +482,34 @@ def cluster_deduplicate(
         names = list(factors.columns)
         if not names:
             return ClusterDeduplicationResult((), (), {}, pd.DataFrame(), corr_threshold)
-        corr_df = factors.corr(method=method, min_periods=v_min)
+        ic_vals = factors.to_numpy(dtype=np.float64, copy=False)
+        k_ic = len(names)
+        mat_ic = np.full((k_ic, k_ic), np.nan, dtype=np.float64)
+        np.fill_diagonal(mat_ic, 1.0)
+        for i in range(k_ic):
+            xi_all = ic_vals[:, i]
+            fi = np.isfinite(xi_all)
+            for j in range(i + 1, k_ic):
+                xj_all = ic_vals[:, j]
+                m = fi & np.isfinite(xj_all)
+                if int(m.sum()) < v_min:
+                    continue
+                xi = xi_all[m]
+                xj = xj_all[m]
+                if method == "spearman":
+                    r = spearman_1d(xi, xj)
+                else:
+                    if is_constant_1d(xi) or is_constant_1d(xj):
+                        r = math.nan
+                    else:
+                        dx = xi - float(xi.mean())
+                        dy = xj - float(xj.mean())
+                        den = math.sqrt(float(np.dot(dx, dx) * np.dot(dy, dy)))
+                        r = float(np.clip(np.dot(dx, dy) / den, -1.0, 1.0)) if den > 0.0 else math.nan
+                if math.isfinite(r):
+                    mat_ic[i, j] = r
+                    mat_ic[j, i] = r
+        corr_df = pd.DataFrame(mat_ic, index=names, columns=names)
         return _greedy_cluster_dedup(names, corr_df, scores, corr_threshold)
     raise ValueError(f"mode must be 'cross_section' or 'ic_series', got {mode!r}.")
 
