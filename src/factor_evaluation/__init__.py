@@ -4,11 +4,13 @@ from __future__ import annotations
 
 from factor_evaluation.admission import (
     AdmissionGateCheck,
+    BatchAdmissionResult,
     FactorAdmissionResult,
     FactorLifecycleState,
     FactorRouteDecision,
     LifecycleStatusResult,
     audit_factor_admission,
+    audit_factor_batch,
     evaluate_factor_lifecycle,
 )
 from factor_evaluation.attribution import (
@@ -88,6 +90,7 @@ __all__ = [
     "factor_crowding_metrics",
     "evaluate_factor_lifecycle",
     "audit_factor_admission",
+    "audit_factor_batch",
     "signal_quality",
     "discrete_half_life",
     "evaluate_horizons",
@@ -121,5 +124,6 @@ __all__ = [
     "FactorRouteDecision",
     "LifecycleStatusResult",
     "AdmissionGateCheck",
+    "BatchAdmissionResult",
     "FactorAdmissionResult",
 ]
