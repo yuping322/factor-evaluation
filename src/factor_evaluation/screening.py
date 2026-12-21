@@ -98,7 +98,7 @@ def evaluate_factor_robustness(
     to prevent full-sample sign peeking. All directional IC metrics are aligned so
     positive values indicate performance in the locked discovery direction.
     """
-    s = pd.Series(ic_series).dropna()
+    s = pd.Series(ic_series).astype(np.float64).replace([np.inf, -np.inf], np.nan).dropna()
     if not isinstance(s.index, pd.DatetimeIndex):
         s.index = pd.to_datetime(s.index)
     s = s.sort_index()

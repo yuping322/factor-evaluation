@@ -375,3 +375,43 @@ def test_cross_module_adversarial_edge_cases() -> None:
     r2 = screening.evaluate_factor_robustness(ic_s * 0.5, factor_name="dup_fac")
     with pytest.raises(ValueError, match="Duplicate"):
         screening.apply_screening_gates([r1, r2])
+
+
+def test_framework_level_hygiene_invariants() -> None:
+    """Verify NaN-safe sorting, unsorted/inf time-series hygiene, fail-fast validation, and top-level exports."""
+    import pytest
+
+    _, _, close, good_factor, _, elig = _make_persistent_panel(seed=909, n_dates=260, n_assets=30)
+    dates = close.index
+
+    # 1. evaluate_factor_lifecycle sorts unsorted dates and strips +/-inf without RuntimeWarning
+    ic_unsorted = pd.Series([0.05, np.inf, 0.04, -0.02, -0.03, 0.05], index=dates[[5, 4, 3, 2, 1, 0]])
+    lc = fe.evaluate_factor_lifecycle(ic_unsorted)
+    assert lc.state_history.index.is_monotonic_increasing
+    assert len(lc.state_history) == 5
+
+    # 2. screening.evaluate_factor_robustness exported at top-level and strips +/-inf
+    ic_inf = pd.Series([0.02, 0.03, np.inf, 0.01] * 15, index=dates[:60])
+    rec = fe.evaluate_factor_robustness(ic_inf, factor_name="inf_cleaned")
+    assert np.isfinite(rec.full_mean_ic)
+    assert rec.n_obs == 45
+
+    # 3. cluster_deduplicate NaN score never beats a valid finite score
+    dedup = fe.cluster_deduplicate(
+        {"nan_fac": good_factor, "strong_fac": good_factor * 1.01},
+        scores={"nan_fac": float("nan"), "strong_fac": 2.5},
+        eligible=elig,
+    )
+    assert dedup.kept_factors == ("strong_fac",)
+
+    # 4. Fail-fast parameter validation across admission, attribution, and governance
+    with pytest.raises(ValueError, match="max_library_corr"):
+        fe.audit_factor_admission("x", good_factor, close, eligible=elig, max_library_corr=0.0)
+    with pytest.raises(ValueError, match="rebalance_every"):
+        fe.audit_factor_admission("x", good_factor, close, eligible=elig, rebalance_every=0)
+    with pytest.raises(ValueError, match="fdr_alpha"):
+        fe.audit_factor_batch({"x": good_factor}, close, eligible=elig, fdr_alpha=0.0)
+    with pytest.raises(ValueError, match="ridge"):
+        fe.pure_factor_returns(good_factor.iloc[1:], close.pct_change(fill_method=None).iloc[1:], ridge=-1.0)
+    with pytest.raises(ValueError, match="periods_per_year"):
+        fe.deflated_sharpe_ratio(close.pct_change(fill_method=None).iloc[1:, 0], num_trials=10, periods_per_year=0)

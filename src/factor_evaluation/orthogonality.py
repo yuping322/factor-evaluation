@@ -404,7 +404,10 @@ def cluster_deduplicate(
     names = list(factors.keys())
 
     if scores is not None:
-        priority = sorted(names, key=lambda n: (-float(scores.get(n, 0.0)), n))
+        def _score_key(n: str) -> tuple[float, str]:
+            val = float(scores.get(n, 0.0))
+            return (-val if np.isfinite(val) else float('inf'), n)
+        priority = sorted(names, key=_score_key)
     else:
         priority = list(names)
 

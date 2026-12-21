@@ -183,6 +183,8 @@ def placebo_test(
         raise ValueError("n_trials must be >= 10")
     if n_holdings < 1:
         raise ValueError("n_holdings must be >= 1")
+    if periods_per_year < 1:
+        raise ValueError("periods_per_year must be >= 1")
 
     obs_clean = observed_returns.replace([np.inf, -np.inf], np.nan).dropna()
     if len(obs_clean) < 2:
@@ -251,6 +253,8 @@ def block_bootstrap_stress(
         raise ValueError("block_length must be >= 1")
     if n_paths < 50:
         raise ValueError("n_paths must be >= 50")
+    if periods_per_year < 1:
+        raise ValueError("periods_per_year must be >= 1")
 
     raw = returns.to_numpy(dtype=np.float64, copy=False)
     arr = raw[np.isfinite(raw)]
@@ -422,6 +426,10 @@ def deflated_sharpe_ratio(
     """
     if num_trials < 1:
         raise ValueError("num_trials must be >= 1")
+    if periods_per_year < 1:
+        raise ValueError("periods_per_year must be >= 1")
+    if not (0.0 <= min_dsr <= 1.0):
+        raise ValueError("min_dsr must lie in [0, 1]")
     arr = np.asarray(returns, dtype=np.float64)
     arr = arr[np.isfinite(arr)]
     n = int(arr.size)
@@ -495,6 +503,10 @@ def probability_of_backtest_overfitting(
     """
     if n_partitions < 4 or n_partitions % 2 != 0:
         raise ValueError("n_partitions must be an even integer >= 4")
+    if periods_per_year < 1:
+        raise ValueError("periods_per_year must be >= 1")
+    if not (0.0 <= max_pbo <= 1.0):
+        raise ValueError("max_pbo must lie in [0, 1]")
     clean = strategy_returns.replace([np.inf, -np.inf], np.nan).dropna(how="any")
     t_len, m = clean.shape
     if m < 2:

@@ -121,7 +121,12 @@ def evaluate_factor_lifecycle(
     if horizon < 1:
         raise ValueError("horizon must be >= 1")
 
-    clean = ic_series.dropna().astype(np.float64)
+    clean = (
+        ic_series.sort_index()
+        .astype(np.float64)
+        .replace([np.inf, -np.inf], np.nan)
+        .dropna()
+    )
     if len(clean) == 0:
         empty_hist = pd.Series(dtype=object, name="lifecycle_state")
         return LifecycleStatusResult(
@@ -489,6 +494,24 @@ def audit_factor_admission(
         raise ValueError(f"min_cross_section must be >= 2, got {min_cross_section}")
     if not horizons or any((not isinstance(h, int) or h < 1) for h in horizons):
         raise ValueError(f"horizons must be a non-empty tuple of positive integers, got {horizons!r}")
+    if direction is not None and direction not in (1, -1):
+        raise ValueError(f"direction must be 1, -1, or None, got {direction!r}")
+    if not (0.0 <= min_coverage <= 1.0):
+        raise ValueError(f"min_coverage must lie in [0, 1], got {min_coverage}")
+    if not (0.0 < max_library_corr <= 1.0):
+        raise ValueError(f"max_library_corr must lie in (0, 1], got {max_library_corr}")
+    if min_icir < 0.0:
+        raise ValueError(f"min_icir must be >= 0, got {min_icir}")
+    if min_half_life_days < 0.0:
+        raise ValueError(f"min_half_life_days must be >= 0, got {min_half_life_days}")
+    if n_groups < 2:
+        raise ValueError(f"n_groups must be >= 2, got {n_groups}")
+    if rebalance_every is not None and rebalance_every < 1:
+        raise ValueError(f"rebalance_every must be >= 1, got {rebalance_every}")
+    if buy_cost_bps < 0.0 or sell_cost_bps < 0.0:
+        raise ValueError("buy_cost_bps and sell_cost_bps must be >= 0")
+    if min_gate_short_avoidance < 0.0:
+        raise ValueError(f"min_gate_short_avoidance must be >= 0, got {min_gate_short_avoidance}")
 
     common_dates = factor.index.intersection(close.index).intersection(eligible.index).sort_values()
     common_assets = factor.columns.intersection(close.columns).intersection(eligible.columns)
@@ -812,6 +835,16 @@ def audit_factor_batch(
         "lifecycle_state",
         "failed_gates",
     ]
+    if fdr_method not in ("BH", "BY"):
+        raise ValueError(f"fdr_method must be 'BH' or 'BY', got {fdr_method!r}")
+    if fdr_alpha is not None and not (0.0 < fdr_alpha <= 1.0):
+        raise ValueError(f"fdr_alpha must lie in (0, 1], got {fdr_alpha}")
+    if not (0.0 < max_library_corr <= 1.0):
+        raise ValueError(f"max_library_corr must lie in (0, 1], got {max_library_corr}")
+    if directions is not None:
+        for k_dir, v_dir in directions.items():
+            if v_dir not in (1, -1):
+                raise ValueError(f"directions[{k_dir!r}] must be 1 or -1, got {v_dir!r}")
     if not candidates:
         return BatchAdmissionResult(
             results={},
@@ -848,7 +881,13 @@ def audit_factor_batch(
         priorities.append((score, name))
         raw_pvals[name] = p_val
 
-    ordered_names = [name for _, name in sorted(priorities, key=lambda item: (-item[0], item[1]))]
+    ordered_names = [
+        name
+        for _, name in sorted(
+            priorities,
+            key=lambda item: (-item[0] if math.isfinite(item[0]) else math.inf, item[1]),
+        )
+    ]
 
     fdr_df = adjust_pvalues(raw_pvals, method=fdr_method)
     fdr_q_map = dict(zip(fdr_df["hypothesis_id"], fdr_df["adjusted_p"], strict=True))

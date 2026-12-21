@@ -62,6 +62,13 @@ from factor_evaluation.results import (
     PortfolioParameters,
     PortfolioResult,
 )
+from factor_evaluation.screening import (
+    FactorScreenRecord,
+    ScreeningConfig,
+    apply_screening_gates,
+    cluster_and_deduplicate,
+    evaluate_factor_robustness,
+)
 from factor_evaluation.slices import (
     SliceComparisonResult,
     SliceEvaluationResult,
@@ -126,4 +133,9 @@ __all__ = [
     "AdmissionGateCheck",
     "BatchAdmissionResult",
     "FactorAdmissionResult",
+    "ScreeningConfig",
+    "FactorScreenRecord",
+    "evaluate_factor_robustness",
+    "apply_screening_gates",
+    "cluster_and_deduplicate",
 ]
