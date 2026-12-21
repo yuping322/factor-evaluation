@@ -18,6 +18,7 @@ from factor_evaluation._validate import (
     validate_eligible_frame,
     validate_float,
     validate_int,
+    validate_real_numeric_dtype,
     validate_wide_frame_axes,
 )
 from factor_evaluation.research import adjust_pvalues
@@ -329,6 +330,7 @@ def dynamic_effectiveness_gate(
     if not isinstance(ic_series, pd.Series):
         raise TypeError("Parameter 'ic_series' must be a pandas Series.")
     validate_date_index(ic_series.index, "ic_series")
+    validate_real_numeric_dtype(ic_series.dtype, "ic_series")
     v_win = validate_int(window, "window", min_value=1)
     v_min = validate_int(min_periods, "min_periods", min_value=1)
     v_lag = validate_int(lag, "lag", min_value=1)

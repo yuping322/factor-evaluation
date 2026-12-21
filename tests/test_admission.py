@@ -569,14 +569,16 @@ def test_round6_staggered_and_disjoint_library_gate4() -> None:
 
 
 def test_round7_tz_svd_and_batch_isolation() -> None:
-    """Verify tz-aware screening normalization, ridge=0 SVD stability, and zero-overlap batch isolation."""
+    """Verify strict tz-naive screening contract, ridge=0 SVD stability, and zero-overlap batch isolation."""
+    import pytest
+
     _, _, close, good_factor, _, elig = _make_persistent_panel(seed=949, n_dates=260, n_assets=30)
 
-    # 1. evaluate_factor_robustness handles timezone-aware DatetimeIndex cleanly
+    # 1. evaluate_factor_robustness strictly rejects timezone-aware DatetimeIndex per unified contract
     tz_dates = pd.bdate_range("2020-01-01", periods=60, tz="Asia/Shanghai")
     ic_tz = pd.Series(np.random.default_rng(7).normal(0.02, 0.03, 60), index=tz_dates)
-    rec = fe.evaluate_factor_robustness(ic_tz, factor_name="tz_fac")
-    assert rec.n_obs == 60
+    with pytest.raises(ValueError, match="timezone"):
+        fe.evaluate_factor_robustness(ic_tz, factor_name="tz_fac")
 
     # 2. audit_factor_batch isolates zero-overlap candidates as REJECT without crashing valid candidates
     old_dates = pd.bdate_range("2010-01-01", periods=40)

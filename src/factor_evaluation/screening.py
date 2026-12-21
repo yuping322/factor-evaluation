@@ -10,7 +10,12 @@ import numpy as np
 import pandas as pd
 from quant_core.evaluation import newey_west_tstat
 
-from factor_evaluation._validate import validate_float, validate_int, validate_unique_axes
+from factor_evaluation._validate import (
+    validate_and_sort_time_series,
+    validate_float,
+    validate_int,
+    validate_unique_axes,
+)
 from factor_evaluation.research import adjust_pvalues
 
 
@@ -33,6 +38,20 @@ class ScreeningConfig:
     min_loyo_pos_year_ratio: float = 0.60
     max_decay_drop_ratio: float = 0.25
     cluster_corr_threshold: float = 0.70
+
+    def __post_init__(self) -> None:
+        validate_int(self.nw_lags, "nw_lags", min_value=0)
+        if self.fdr_method not in ("BH", "BY"):
+            raise ValueError(f"fdr_method must be 'BH' or 'BY', got {self.fdr_method!r}")
+        validate_float(self.fdr_alpha, "fdr_alpha", min_exclusive=0.0, max_inclusive=1.0)
+        validate_int(self.min_obs, "min_obs", min_value=1)
+        validate_int(self.min_years, "min_years", min_value=1)
+        validate_float(self.min_coverage, "min_coverage", min_value=0.0, max_inclusive=1.0)
+        validate_float(self.min_abs_nw_t, "min_abs_nw_t", min_value=0.0)
+        validate_float(self.min_positive_year_ratio, "min_positive_year_ratio", min_value=0.0, max_inclusive=1.0)
+        validate_float(self.min_loyo_pos_year_ratio, "min_loyo_pos_year_ratio", min_value=0.0, max_inclusive=1.0)
+        validate_float(self.max_decay_drop_ratio, "max_decay_drop_ratio", min_value=0.0, max_inclusive=1.0)
+        validate_float(self.cluster_corr_threshold, "cluster_corr_threshold", min_exclusive=0.0, max_inclusive=1.0)
 
 
 @dataclass(frozen=True, slots=True)
@@ -99,12 +118,11 @@ def evaluate_factor_robustness(
     to prevent full-sample sign peeking. All directional IC metrics are aligned so
     positive values indicate performance in the locked discovery direction.
     """
-    s = pd.Series(ic_series).astype(np.float64).replace([np.inf, -np.inf], np.nan).dropna()
+    s = pd.Series(ic_series)
     if not isinstance(s.index, pd.DatetimeIndex):
         s.index = pd.to_datetime(s.index)
-    if s.index.tz is not None:
-        s.index = s.index.tz_localize(None)
-    s = s.sort_index()
+    s = validate_and_sort_time_series(s, "ic_series").astype(np.float64)
+    s = s.replace([np.inf, -np.inf], np.nan).dropna()
 
     n_obs = int(len(s))
     if n_obs == 0:
@@ -373,6 +391,7 @@ def cluster_and_deduplicate(
     min_periods: int = 200,
 ) -> pd.DataFrame:
     """Greedy correlation-based clustering to collapse parameter variants into independent families."""
+    validate_unique_axes(ic_matrix, "ic_matrix")
     corr_threshold = validate_float(corr_threshold, "corr_threshold", min_exclusive=0.0, max_inclusive=1.0)
     min_periods = validate_int(min_periods, "min_periods", min_value=2)
     validate_unique_axes(ic_matrix, "ic_matrix")

@@ -19,6 +19,7 @@ from factor_evaluation._validate import (
     validate_int,
     validate_method,
     validate_numeric_frame,
+    validate_sign,
     validate_unique_axes,
     validate_wide_frame_axes,
 )
@@ -141,12 +142,14 @@ def discrete_half_life(
     linearly interpolated between the bracketing lags with ``reason="INTERPOLATED"``
     whenever a gap spans the crossing.
     """
-    if direction not in (1, -1):
-        raise ValueError(f"Parameter 'direction' must be 1 or -1, got {direction!r}.")
+    direction = validate_sign(direction, "direction")
     if not delayed_ic_by_lag:
         return HalfLifeResult(None, direction, math.nan, math.nan, "SEQUENCE_GAP")
 
-    lags = sorted(delayed_ic_by_lag.keys())
+    for k in delayed_ic_by_lag:
+        if isinstance(k, (bool, np.bool_)) or not isinstance(k, (int, np.integer)):
+            raise TypeError(f"Lag keys must be integers, got {type(k).__name__}.")
+    lags = sorted(int(k) for k in delayed_ic_by_lag.keys())
     has_gap = lags != list(range(1, lags[-1] + 1))
     if lags[0] != 1 or (has_gap and not allow_interpolation):
         return HalfLifeResult(None, direction, math.nan, math.nan, "SEQUENCE_GAP")
@@ -422,8 +425,8 @@ def ablation_compare(
     confidence: float = 0.95,
 ) -> AblationResult:
     """Paired ablation comparison on common visible universe (Section 3.4 & 3.5)."""
-    if baseline_direction not in (1, -1) or candidate_direction not in (1, -1):
-        raise ValueError("Directions must be 1 or -1.")
+    baseline_direction = validate_sign(baseline_direction, "baseline_direction")
+    candidate_direction = validate_sign(candidate_direction, "candidate_direction")
     v_block = validate_int(block_size, "block_size", min_value=1)
     v_boot = validate_int(n_bootstrap, "n_bootstrap", min_value=1)
     v_conf = validate_float(confidence, "confidence", min_value=0.0, max_exclusive=1.0)
@@ -576,10 +579,14 @@ def adjust_pvalues(
     placeholders: list[bool] = []
     for k in ids:
         v = p_values[k]
-        if v is None or (isinstance(v, float) and math.isnan(v)):
+        if v is None or (isinstance(v, (float, np.floating)) and math.isnan(float(v))):
             raw_list.append(1.0)
             placeholders.append(True)
         else:
+            if isinstance(v, (bool, np.bool_)) or not isinstance(
+                v, (int, float, np.integer, np.floating)
+            ):
+                raise TypeError(f"p-value for {k!r} must be a real number or None, got {type(v).__name__}.")
             fv = float(v)
             if not (0.0 <= fv <= 1.0):
                 raise ValueError(f"p-value for {k!r} must be in [0, 1], got {fv}.")

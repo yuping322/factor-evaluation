@@ -13,7 +13,7 @@ import pandas as pd
 from factor_evaluation._validate import validate_float, validate_int, validate_unique_axes
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class PureFactorReturnResult:
     """Result of cross-sectional WLS Fama-MacBeth pure factor return decomposition."""
 
@@ -29,7 +29,7 @@ class PureFactorReturnResult:
     n_dates: int
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class FactorCrowdingResult:
     """Time-series factor crowding diagnostics (activity spread & co-movement)."""
 
@@ -122,6 +122,8 @@ def pure_factor_returns(
         w_arr = weights.reindex(index=common_dates, columns=common_assets).to_numpy(
             dtype=np.float64
         )
+        if np.any(np.isfinite(w_arr) & (w_arr < 0.0)):
+            raise ValueError("Parameter 'weights' must be non-negative.")
     else:
         w_arr = np.ones((len(common_dates), len(common_assets)), dtype=np.float64)
 
@@ -338,9 +340,10 @@ def factor_crowding_metrics(
 
     def _rolling_z(raw: np.ndarray) -> pd.Series:
         s = pd.Series(raw, index=common_dates)
+        s_past = s.shift(1)
         min_p = min(z_window, max(20, z_window // 4))
-        mu = s.rolling(z_window, min_periods=min_p).mean()
-        sd = s.rolling(z_window, min_periods=min_p).std(ddof=1)
+        mu = s_past.rolling(z_window, min_periods=min_p).mean()
+        sd = s_past.rolling(z_window, min_periods=min_p).std(ddof=1)
         z = (s - mu) / sd.replace(0.0, np.nan)
         return z
 

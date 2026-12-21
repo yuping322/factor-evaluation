@@ -14,10 +14,15 @@ from dataclasses import dataclass
 import numpy as np
 import pandas as pd
 
-from factor_evaluation._validate import validate_float, validate_int, validate_unique_axes
+from factor_evaluation._validate import (
+    validate_and_sort_time_series,
+    validate_float,
+    validate_int,
+    validate_unique_axes,
+)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class PlaceboTestResult:
     """Result of a deterministic random-selection placebo test."""
 
@@ -32,7 +37,7 @@ class PlaceboTestResult:
     n_trials: int
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class BootstrapStressResult:
     """Result of a deterministic moving-block bootstrap stress test."""
 
@@ -47,7 +52,7 @@ class BootstrapStressResult:
     p95_mdd: float
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class ParameterPlateauResult:
     """Summary of parameter-perturbation stability across a wide plateau."""
 
@@ -103,7 +108,7 @@ def shrunk_ir_weights(
     if max_weight * n_cols < 1.0 - 1e-9:
         raise ValueError(f"max_weight ({max_weight}) * n_cols ({n_cols}) is below 1.0")
 
-    ic_sorted = ic_frame.sort_index()
+    ic_sorted = validate_and_sort_time_series(ic_frame, "ic_frame")
     vals = ic_sorted.to_numpy(dtype=np.float64, copy=False)
     n_rows = vals.shape[0]
     w_out = np.empty((n_rows, n_cols), dtype=np.float64)
@@ -191,9 +196,8 @@ def placebo_test(
     validate_unique_axes(asset_returns, "asset_returns")
     validate_unique_axes(eligible_mask, "eligible_mask")
 
-    if not observed_returns.index.is_unique:
-        raise ValueError("Parameter 'observed_returns' index must not contain duplicate labels.")
-    obs_clean = observed_returns.sort_index().replace([np.inf, -np.inf], np.nan).dropna()
+    obs_sorted = validate_and_sort_time_series(observed_returns, "observed_returns")
+    obs_clean = obs_sorted.replace([np.inf, -np.inf], np.nan).dropna()
     if len(obs_clean) < 2:
         raise ValueError("observed_returns must contain at least 2 finite observations")
     dates = obs_clean.index
@@ -203,19 +207,31 @@ def placebo_test(
     ar = (
         asset_returns.reindex(index=dates)
         .replace([np.inf, -np.inf], np.nan)
-        .fillna(0.0)
         .to_numpy(dtype=np.float64, copy=False)
     )
+    finite_ar = np.isfinite(ar)
     rebal = pd.DatetimeIndex(sorted({d for d in rebalance_dates if d <= dates[-1]}))
-    elig_rebal = eligible_mask.reindex(index=rebal, columns=asset_returns.columns, fill_value=False).astype(bool).to_numpy(dtype=bool)
+    elig_rebal = (
+        eligible_mask.reindex(index=rebal, columns=asset_returns.columns, fill_value=False)
+        .astype(bool)
+        .to_numpy(dtype=bool)
+    )
 
     slices: list[tuple[np.ndarray, np.ndarray]] = []
     for i, dt in enumerate(rebal):
         next_dt = rebal[i + 1] if i + 1 < len(rebal) else dates[-1]
         hm = np.where((dates > dt) & (dates <= next_dt))[0]
-        avail = np.where(elig_rebal[i])[0]
-        if hm.size > 0 and avail.size > 0:
+        if hm.size == 0:
+            continue
+        has_ret = finite_ar[hm].any(axis=0)
+        avail = np.where(elig_rebal[i] & has_ret)[0]
+        if avail.size > 0:
             slices.append((hm, avail))
+
+    if not slices:
+        raise ValueError(
+            "No valid placebo rebalance slices with eligible assets and finite asset_returns."
+        )
 
     rng = np.random.default_rng(seed)
     null_cagrs = np.empty(n_trials, dtype=np.float64)
@@ -227,12 +243,19 @@ def placebo_test(
         for hm, avail in slices:
             k = min(n_holdings, avail.size)
             picks = rng.choice(avail, size=k, replace=False)
-            sim[hm] = ar[np.ix_(hm, picks)].mean(axis=1)
+            sub = ar[np.ix_(hm, picks)]
+            sub_fin = np.isfinite(sub)
+            cnt = sub_fin.sum(axis=1)
+            tot = np.where(sub_fin, sub, 0.0).sum(axis=1)
+            sim[hm] = np.where(cnt > 0, tot / np.where(cnt > 0, cnt, 1), 0.0)
             if cost_per_rebalance > 0.0:
                 sim[hm[0]] -= cost_per_rebalance
         cagr_b, sh_b = _annualized_cagr_sharpe(sim, periods_per_year)
         null_cagrs[b] = cagr_b
         null_sharpes[b] = sh_b
+
+    p_cagr = float((1 + int(np.sum(null_cagrs >= obs_cagr))) / (1 + n_trials))
+    p_sharpe = float((1 + int(np.sum(null_sharpes >= obs_sharpe))) / (1 + n_trials))
 
     return PlaceboTestResult(
         observed_cagr=obs_cagr,
@@ -241,8 +264,8 @@ def placebo_test(
         null_cagr_std=float(null_cagrs.std(ddof=1)),
         null_sharpe_mean=float(null_sharpes.mean()),
         null_sharpe_std=float(null_sharpes.std(ddof=1)),
-        p_value_cagr=float((null_cagrs >= obs_cagr).mean()),
-        p_value_sharpe=float((null_sharpes >= obs_sharpe).mean()),
+        p_value_cagr=p_cagr,
+        p_value_sharpe=p_sharpe,
         n_trials=n_trials,
     )
 
@@ -260,7 +283,8 @@ def block_bootstrap_stress(
     n_paths = validate_int(n_paths, "n_paths", min_value=50)
     periods_per_year = validate_int(periods_per_year, "periods_per_year", min_value=1)
 
-    raw = returns.to_numpy(dtype=np.float64, copy=False)
+    ret_sorted = validate_and_sort_time_series(returns, "returns")
+    raw = ret_sorted.to_numpy(dtype=np.float64, copy=False)
     arr = raw[np.isfinite(raw)]
     n = arr.size
     if n < block_length + 1:
@@ -306,12 +330,16 @@ def parameter_plateau_check(
     min_sharpe_floor: float = 0.30,
 ) -> ParameterPlateauResult:
     """Verify performance stability across +/-30% parameter perturbations."""
-    if not math.isfinite(max_sharpe_cv) or max_sharpe_cv < 0.0:
-        raise ValueError(f"max_sharpe_cv must be finite and >= 0, got {max_sharpe_cv!r}")
-    if not math.isfinite(min_sharpe_floor):
-        raise ValueError(f"min_sharpe_floor must be finite, got {min_sharpe_floor!r}")
-    sh = np.asarray(variant_sharpes, dtype=np.float64)
-    cg = np.asarray(variant_cagrs, dtype=np.float64)
+    max_sharpe_cv = validate_float(max_sharpe_cv, "max_sharpe_cv", min_value=0.0)
+    min_sharpe_floor = validate_float(min_sharpe_floor, "min_sharpe_floor")
+    sh_raw = np.asarray(variant_sharpes)
+    cg_raw = np.asarray(variant_cagrs)
+    if sh_raw.dtype == np.bool_ or cg_raw.dtype == np.bool_:
+        raise TypeError("variant_sharpes and variant_cagrs must not have boolean dtype")
+    sh = sh_raw.astype(np.float64)
+    cg = cg_raw.astype(np.float64)
+    if sh.ndim != 1 or cg.ndim != 1:
+        raise ValueError("variant_sharpes and variant_cagrs must be 1D sequences")
     if sh.size == 0 or sh.size != cg.size:
         raise ValueError("variant_sharpes and variant_cagrs must be non-empty and same length")
     if not (np.all(np.isfinite(sh)) and np.all(np.isfinite(cg))):
@@ -339,7 +367,7 @@ def parameter_plateau_check(
 
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class DeflatedSharpeResult:
     """Bailey & Lopez de Prado (2014) Deflated Sharpe Ratio result."""
 
@@ -353,7 +381,7 @@ class DeflatedSharpeResult:
     passes_red_line: bool
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class PBOResult:
     """Bailey et al. (2015) CSCV Probability of Backtest Overfitting result."""
 
@@ -439,7 +467,14 @@ def deflated_sharpe_ratio(
     min_dsr = validate_float(min_dsr, "min_dsr", min_value=0.0, max_inclusive=1.0)
     if trial_sharpe_std is not None:
         trial_sharpe_std = validate_float(trial_sharpe_std, "trial_sharpe_std", min_exclusive=0.0)
-    arr = np.asarray(returns, dtype=np.float64)
+    if isinstance(returns, pd.Series):
+        returns = validate_and_sort_time_series(returns, "returns")
+    raw_arr = np.asarray(returns)
+    if raw_arr.dtype == np.bool_ or np.iscomplexobj(raw_arr):
+        raise TypeError(f"Parameter 'returns' must have a real numeric dtype, got {raw_arr.dtype}.")
+    arr = raw_arr.astype(np.float64)
+    if arr.ndim != 1:
+        raise ValueError("returns must be a 1D Series or array")
     arr = arr[np.isfinite(arr)]
     n = int(arr.size)
     if n < 10:
@@ -515,40 +550,55 @@ def probability_of_backtest_overfitting(
         raise ValueError("n_partitions must be an even integer >= 4")
     periods_per_year = validate_int(periods_per_year, "periods_per_year", min_value=1)
     max_pbo = validate_float(max_pbo, "max_pbo", min_value=0.0, max_inclusive=1.0)
-    validate_unique_axes(strategy_returns, "strategy_returns")
-    clean = strategy_returns.sort_index().replace([np.inf, -np.inf], np.nan).dropna(how="any")
+    sr_sorted = validate_and_sort_time_series(strategy_returns, "strategy_returns")
+    clean = sr_sorted.replace([np.inf, -np.inf], np.nan).dropna(how="any")
     t_len, m = clean.shape
     if m < 2:
         raise ValueError("strategy_returns must have at least 2 strategy columns")
     if t_len < n_partitions * 5:
         raise ValueError("Not enough rows for requested n_partitions")
 
-    usable = (t_len // n_partitions) * n_partitions
+    block_len = t_len // n_partitions
+    usable = block_len * n_partitions
     mat = clean.iloc[:usable].to_numpy(dtype=np.float64)
-    blocks = np.split(mat, n_partitions, axis=0)
+    blocks_3d = mat.reshape(n_partitions, block_len, m)
+    b_sum = blocks_3d.sum(axis=1)
+    b_sum_sq = np.einsum("sbm,sbm->sm", blocks_3d, blocks_3d)
+    total_sum = b_sum.sum(axis=0)
+    total_sum_sq = b_sum_sq.sum(axis=0)
+
     half = n_partitions // 2
-    all_idx = set(range(n_partitions))
+    n_half = float(half * block_len)
+    dof_half = float(half * block_len - 1)
+    ann = math.sqrt(periods_per_year)
 
     logits: list[float] = []
     underperform = 0
-    ann = math.sqrt(periods_per_year)
 
     for is_idx in itertools.combinations(range(n_partitions), half):
-        oos_idx = tuple(sorted(all_idx - set(is_idx)))
-        is_mat = np.concatenate([blocks[i] for i in is_idx], axis=0)
-        oos_mat = np.concatenate([blocks[i] for i in oos_idx], axis=0)
+        idx_arr = list(is_idx)
+        is_s1 = b_sum[idx_arr].sum(axis=0)
+        is_s2 = b_sum_sq[idx_arr].sum(axis=0)
+        oos_s1 = total_sum - is_s1
+        oos_s2 = total_sum_sq - is_s2
 
-        is_sd = np.std(is_mat, axis=0, ddof=1)
-        oos_sd = np.std(oos_mat, axis=0, ddof=1)
+        is_mean = is_s1 / n_half
+        oos_mean = oos_s1 / n_half
+        is_var = np.maximum(is_s2 - n_half * is_mean * is_mean, 0.0) / dof_half
+        oos_var = np.maximum(oos_s2 - n_half * oos_mean * oos_mean, 0.0) / dof_half
+        is_sd = np.sqrt(is_var)
+        oos_sd = np.sqrt(oos_var)
+
         safe_is_sd = np.where(is_sd > 1e-12, is_sd, 1.0)
         safe_oos_sd = np.where(oos_sd > 1e-12, oos_sd, 1.0)
-        is_sr = np.where(is_sd > 1e-12, np.mean(is_mat, axis=0) / safe_is_sd * ann, -1e9)
-        oos_sr = np.where(oos_sd > 1e-12, np.mean(oos_mat, axis=0) / safe_oos_sd * ann, -1e9)
+        is_sr = np.where(is_sd > 1e-12, is_mean / safe_is_sd * ann, -1e9)
+        oos_sr = np.where(oos_sd > 1e-12, oos_mean / safe_oos_sd * ann, -1e9)
 
         best_is = int(np.argmax(is_sr))
-        # Relative OOS rank of the IS winner in (0, 1)
-        better_or_equal = float(np.sum(oos_sr <= oos_sr[best_is]))
-        w_bar = better_or_equal / float(m + 1)
+        winner_oos = oos_sr[best_is]
+        strictly_less = float(np.sum(oos_sr < winner_oos - 1e-12))
+        tied = float(np.sum(np.abs(oos_sr - winner_oos) <= 1e-12))
+        w_bar = (strictly_less + 0.5 * (tied + 1.0)) / float(m + 1)
         w_bar = min(max(w_bar, 1e-6), 1.0 - 1e-6)
         logit = math.log(w_bar / (1.0 - w_bar))
         logits.append(logit)

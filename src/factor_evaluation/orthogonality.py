@@ -6,7 +6,6 @@ All cross-sectional operations operate strictly date-by-date (zero lookahead).
 
 from __future__ import annotations
 
-import math
 from dataclasses import dataclass
 
 import numpy as np
@@ -15,7 +14,7 @@ import pandas as pd
 from factor_evaluation._validate import validate_float, validate_int, validate_unique_axes
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class CrossSectionalCorrelationResult:
     """Time-averaged cross-sectional correlation summary across candidate factors."""
 
@@ -26,7 +25,7 @@ class CrossSectionalCorrelationResult:
     method: str
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class OrthogonalizationResult:
     """Result of cross-sectional factor orthogonalization."""
 
@@ -37,7 +36,7 @@ class OrthogonalizationResult:
     mean_abs_corr_after: float
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class ClusterDeduplicationResult:
     """Result of correlation-threshold factor deduplication within or across clusters."""
 
@@ -48,7 +47,7 @@ class ClusterDeduplicationResult:
     corr_threshold: float
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class ClusterWeightResult:
     """Result of enforcing hard cluster weight ceilings."""
 
@@ -303,6 +302,7 @@ def orthogonalize_factors(
     min_cross_section:
         Minimum jointly valid assets required to orthogonalize a date.
     """
+    min_cross_section = validate_int(min_cross_section, "min_cross_section", min_value=2)
     if method not in ("symmetric", "sequential"):
         raise ValueError(f"method must be 'symmetric' or 'sequential', got {method!r}")
 
@@ -468,8 +468,12 @@ def cluster_capped_weights(
 
     raw: dict[str, float] = {}
     for k, v in factor_weights.items():
+        if isinstance(v, (bool, np.bool_)) or not isinstance(
+            v, (int, float, np.integer, np.floating)
+        ):
+            raise TypeError(f"factor_weights[{k!r}] must be a real number, got {type(v).__name__}.")
         fv = float(v)
-        if not math.isfinite(fv) or fv < 0.0:
+        if not np.isfinite(fv) or fv < 0.0:
             raise ValueError(f"factor_weights[{k!r}] must be finite and non-negative, got {v!r}")
         raw[k] = fv
     total = sum(raw.values())

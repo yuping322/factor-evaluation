@@ -228,3 +228,54 @@ def validate_decision_dates(
             f"missing dates include {missing[0].date().isoformat()}."
         )
     return normalized, positions
+
+
+
+def validate_real_numeric_dtype(dtype: Any, name: str) -> None:
+    """Reject boolean, complex, and non-numeric dtypes consistently across all modules."""
+    if (
+        pd.api.types.is_bool_dtype(dtype)
+        or pd.api.types.is_complex_dtype(dtype)
+        or not pd.api.types.is_numeric_dtype(dtype)
+    ):
+        raise TypeError(f"Parameter '{name}' must have a real numeric dtype, got {dtype}.")
+
+
+def validate_and_sort_time_series(
+    obj: pd.Series | pd.DataFrame,
+    name: str,
+) -> pd.Series | pd.DataFrame:
+    """Validate unique index/columns, real numeric dtypes, tz-naive/non-NaT dates, and sort chronologically."""
+    if not isinstance(obj, (pd.Series, pd.DataFrame)):
+        raise TypeError(
+            f"Parameter '{name}' must be a pandas Series or DataFrame, got {type(obj).__name__}."
+        )
+    idx = obj.index
+    if not idx.is_unique:
+        raise ValueError(f"Parameter '{name}' index must not contain duplicate labels.")
+    if isinstance(obj, pd.DataFrame):
+        if not obj.columns.is_unique:
+            raise ValueError(f"Parameter '{name}' columns must not contain duplicate labels.")
+        if len(obj) > 0:
+            for col, dtype in zip(obj.columns, obj.dtypes, strict=True):
+                validate_real_numeric_dtype(dtype, f"{name}[{col!r}]")
+    elif len(obj) > 0 or pd.api.types.is_bool_dtype(obj.dtype):
+        validate_real_numeric_dtype(obj.dtype, name)
+    if isinstance(idx, pd.DatetimeIndex):
+        if idx.tz is not None:
+            raise ValueError(f"Parameter '{name}' must have a timezone-naive date index.")
+        if idx.isna().any():
+            raise ValueError(f"Parameter '{name}' date index must not contain NaT values.")
+    if len(idx) > 1 and not idx.is_monotonic_increasing:
+        return obj.sort_index()
+    return obj
+
+
+def validate_sign(value: Any, name: str = "direction") -> Literal[1, -1]:
+    """Validate a strict integer sign (+1 or -1), rejecting booleans."""
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, np.integer)):
+        raise ValueError(f"Parameter '{name}' must be 1 or -1, got {value!r}.")
+    iv = int(value)
+    if iv not in (1, -1):
+        raise ValueError(f"Parameter '{name}' must be 1 or -1, got {value!r}.")
+    return iv  # type: ignore[return-value]

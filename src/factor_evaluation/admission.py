@@ -13,9 +13,11 @@ import numpy as np
 import pandas as pd
 
 from factor_evaluation._validate import (
+    validate_and_sort_time_series,
     validate_float,
     validate_int,
     validate_numeric_frame,
+    validate_sign,
     validate_wide_frame_axes,
 )
 from factor_evaluation.performance import summarize_portfolios
@@ -27,7 +29,7 @@ FactorLifecycleState = Literal["ACTIVE", "WATCHLIST", "DORMANT", "RETIRED"]
 FactorRouteDecision = Literal["MAIN_POOL", "GATE_ONLY", "ENTRY_OVERLAY", "REJECT"]
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class LifecycleStatusResult:
     """Rolling out-of-sample factor lifecycle state and audit trail."""
 
@@ -40,7 +42,7 @@ class LifecycleStatusResult:
     consecutive_weak_months: int
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class AdmissionGateCheck:
     """Single hard admission gate outcome."""
 
@@ -51,7 +53,7 @@ class AdmissionGateCheck:
     detail: str
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class FactorAdmissionResult:
     """Unified 6-gate hard factor admission decision and routing report."""
 
@@ -76,7 +78,7 @@ class FactorAdmissionResult:
     non_overlapping_pvalue: float = float("nan")
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class BatchAdmissionResult:
     """Joint multi-factor admission result with greedy intra-batch deduplication."""
 
@@ -127,9 +129,9 @@ def evaluate_factor_lifecycle(
     min_ic = validate_float(min_ic, "min_ic")
     min_ir = validate_float(min_ir, "min_ir")
 
+    ic_sorted = validate_and_sort_time_series(ic_series, "ic_series")
     clean = (
-        ic_series.sort_index()
-        .astype(np.float64)
+        ic_sorted.astype(np.float64)
         .replace([np.inf, -np.inf], np.nan)
         .dropna()
     )
@@ -149,21 +151,35 @@ def evaluate_factor_lifecycle(
     w24 = retire_months * periods_per_month
     ann_scale = np.sqrt(12.0 * float(periods_per_month) / float(horizon))
 
+    def _safe_roll_ir(mean_s: pd.Series, std_s: pd.Series) -> pd.Series:
+        m_arr = mean_s.to_numpy(dtype=np.float64)
+        s_arr = std_s.to_numpy(dtype=np.float64)
+        out = np.full(m_arr.shape, np.nan, dtype=np.float64)
+        valid_std = np.isfinite(m_arr) & np.isfinite(s_arr) & (s_arr > 1e-12)
+        out[valid_std] = (m_arr[valid_std] / s_arr[valid_std]) * ann_scale
+        zero_std = np.isfinite(m_arr) & np.isfinite(s_arr) & (s_arr <= 1e-12)
+        out[zero_std & (m_arr > 0.0)] = math.inf
+        out[zero_std & (m_arr < 0.0)] = -math.inf
+        out[zero_std & (m_arr == 0.0)] = 0.0
+        return pd.Series(out, index=mean_s.index)
+
     roll12_mean = clean.rolling(w12, min_periods=max(5, periods_per_month)).mean()
     roll12_std = clean.rolling(w12, min_periods=max(5, periods_per_month)).std(ddof=1)
-    roll12_ir = (roll12_mean / roll12_std.replace(0.0, np.nan)) * ann_scale
+    roll12_ir = _safe_roll_ir(roll12_mean, roll12_std)
 
     roll24_mean = clean.rolling(w24, min_periods=max(10, w12)).mean()
     roll24_std = clean.rolling(w24, min_periods=max(10, w12)).std(ddof=1)
-    roll24_ir = (roll24_mean / roll24_std.replace(0.0, np.nan)) * ann_scale
+    roll24_ir = _safe_roll_ir(roll24_mean, roll24_std)
 
     states: list[FactorLifecycleState] = []
     for idx in range(len(clean)):
         m12 = float(roll12_mean.iloc[idx]) if np.isfinite(roll12_mean.iloc[idx]) else 0.0
-        ir12 = float(roll12_ir.iloc[idx]) if np.isfinite(roll12_ir.iloc[idx]) else 0.0
+        raw_ir12 = float(roll12_ir.iloc[idx])
+        ir12 = raw_ir12 if not math.isnan(raw_ir12) else 0.0
         has_24 = idx + 1 >= w24 and np.isfinite(roll24_mean.iloc[idx])
         m24 = float(roll24_mean.iloc[idx]) if has_24 else m12
-        ir24 = float(roll24_ir.iloc[idx]) if (has_24 and np.isfinite(roll24_ir.iloc[idx])) else ir12
+        raw_ir24 = float(roll24_ir.iloc[idx])
+        ir24 = raw_ir24 if (has_24 and not math.isnan(raw_ir24)) else ir12
 
         ok12 = (m12 > min_ic) and (ir12 >= min_ir)
         ok24 = (m24 > min_ic) and (ir24 >= min_ir)
@@ -191,9 +207,11 @@ def evaluate_factor_lifecycle(
     weak_months = weak_periods // periods_per_month
 
     last_m12 = float(roll12_mean.iloc[-1]) if np.isfinite(roll12_mean.iloc[-1]) else 0.0
-    last_ir12 = float(roll12_ir.iloc[-1]) if np.isfinite(roll12_ir.iloc[-1]) else 0.0
+    last_ir12_raw = float(roll12_ir.iloc[-1])
+    last_ir12 = last_ir12_raw if not math.isnan(last_ir12_raw) else 0.0
     last_m24 = float(roll24_mean.iloc[-1]) if np.isfinite(roll24_mean.iloc[-1]) else last_m12
-    last_ir24 = float(roll24_ir.iloc[-1]) if np.isfinite(roll24_ir.iloc[-1]) else last_ir12
+    last_ir24_raw = float(roll24_ir.iloc[-1])
+    last_ir24 = last_ir24_raw if not math.isnan(last_ir24_raw) else last_ir12
 
     return LifecycleStatusResult(
         current_state=states[-1],
@@ -534,8 +552,8 @@ def audit_factor_admission(
     if not horizons or any((isinstance(h, (bool, np.bool_)) or not isinstance(h, (int, np.integer)) or int(h) < 1) for h in horizons):
         raise ValueError(f"horizons must be a non-empty tuple of positive integers, got {horizons!r}")
     horizons = tuple(int(h) for h in horizons)
-    if direction is not None and (isinstance(direction, (bool, np.bool_)) or direction not in (1, -1)):
-        raise ValueError(f"direction must be 1, -1, or None, got {direction!r}")
+    if direction is not None:
+        direction = validate_sign(direction, "direction")
     min_coverage = validate_float(min_coverage, "min_coverage", min_value=0.0, max_inclusive=1.0)
     max_library_corr = validate_float(max_library_corr, "max_library_corr", min_exclusive=0.0, max_inclusive=1.0)
     min_icir = validate_float(min_icir, "min_icir", min_value=0.0)
@@ -891,8 +909,7 @@ def audit_factor_batch(
     min_cross_section = validate_int(min_cross_section, "min_cross_section", min_value=2)
     if directions is not None:
         for k_dir, v_dir in directions.items():
-            if isinstance(v_dir, (bool, np.bool_)) or v_dir not in (1, -1):
-                raise ValueError(f"directions[{k_dir!r}] must be 1 or -1, got {v_dir!r}")
+            validate_sign(v_dir, f"directions[{k_dir!r}]")
     if not candidates:
         return BatchAdmissionResult(
             results={},

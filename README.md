@@ -15,6 +15,7 @@
 | 2 | [组合与收益](factor-return-design.md) | 当时选了谁？何时成交？毛收益、超额、费用、净值如何复算？ |
 | 3 | [完整实验](docs/research.md) | 持续多久？是否稳健？去掉风格暴露后如何？加入基线是否有改善？ |
 | 4 | [验收与反例](docs/acceptance.md) | 数值、时点、缺失、费用、样本外边界和迁移结果是否符合预期？ |
+| 5 | [框架契约与红线](docs/framework_contracts.md) | 全仓统一校验底座、不可变容器、退化边界与因果红线有哪些？ |
 
 **开发起点**。先读第 4 章的迁移地图，运行 [数值样例](docs/examples/acceptance.py) 的 `--reference` 模式。先实现一次单因子调用并核对逐日结果，再实现组合路径。交付前用同一组输入执行 `--package` 模式，再完成第 5 章其余测试。不要先写批处理、注册框架或可视化。
 
@@ -118,7 +119,7 @@ src/factor_evaluation/
     governance.py        因果收缩 IR 权重、安慰剂、块自助法、DSR 与 CSCV PBO
     orthogonality.py     向量化截面相关矩阵、对称/序贯正交与簇权重硬上限
     attribution.py       Fama-MacBeth WLS 纯 Alpha 归因与因果拥挤度监控
-    admission.py         五项硬准入漏斗与滚动样本外生命周期状态机
+    admission.py         六项硬准入漏斗、批量去重与滚动样本外生命周期状态机
     py.typed
 tests/
     unit/                公式、边界和字段
