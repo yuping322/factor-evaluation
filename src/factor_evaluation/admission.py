@@ -12,7 +12,12 @@ from typing import Any, Literal
 import numpy as np
 import pandas as pd
 
-from factor_evaluation._validate import validate_float, validate_int, validate_wide_frame_axes
+from factor_evaluation._validate import (
+    validate_float,
+    validate_int,
+    validate_numeric_frame,
+    validate_wide_frame_axes,
+)
 from factor_evaluation.performance import summarize_portfolios
 from factor_evaluation.portfolios import factor_portfolios
 from factor_evaluation.research import adjust_pvalues, discrete_half_life, signal_quality
@@ -550,6 +555,7 @@ def audit_factor_admission(
 
     validate_wide_frame_axes(factor, "factor")
     validate_wide_frame_axes(close, "close")
+    validate_numeric_frame(close, "close")
     validate_wide_frame_axes(eligible, "eligible")
     if existing_library is not None:
         for lib_name, lib_df in existing_library.items():
@@ -885,7 +891,7 @@ def audit_factor_batch(
     min_cross_section = validate_int(min_cross_section, "min_cross_section", min_value=2)
     if directions is not None:
         for k_dir, v_dir in directions.items():
-            if v_dir not in (1, -1):
+            if isinstance(v_dir, (bool, np.bool_)) or v_dir not in (1, -1):
                 raise ValueError(f"directions[{k_dir!r}] must be 1 or -1, got {v_dir!r}")
     if not candidates:
         return BatchAdmissionResult(
@@ -898,6 +904,7 @@ def audit_factor_batch(
         )
 
     validate_wide_frame_axes(close, "close")
+    validate_numeric_frame(close, "close")
     validate_wide_frame_axes(eligible, "eligible")
     for cand_name, cand_df in candidates.items():
         validate_wide_frame_axes(cand_df, f"candidates[{cand_name!r}]")

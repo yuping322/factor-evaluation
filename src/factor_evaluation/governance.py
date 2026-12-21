@@ -191,6 +191,8 @@ def placebo_test(
     validate_unique_axes(asset_returns, "asset_returns")
     validate_unique_axes(eligible_mask, "eligible_mask")
 
+    if not observed_returns.index.is_unique:
+        raise ValueError("Parameter 'observed_returns' index must not contain duplicate labels.")
     obs_clean = observed_returns.sort_index().replace([np.inf, -np.inf], np.nan).dropna()
     if len(obs_clean) < 2:
         raise ValueError("observed_returns must contain at least 2 finite observations")
@@ -204,7 +206,7 @@ def placebo_test(
         .fillna(0.0)
         .to_numpy(dtype=np.float64, copy=False)
     )
-    rebal = pd.DatetimeIndex(sorted(d for d in rebalance_dates if d <= dates[-1]))
+    rebal = pd.DatetimeIndex(sorted({d for d in rebalance_dates if d <= dates[-1]}))
     elig_rebal = eligible_mask.reindex(index=rebal, columns=asset_returns.columns, fill_value=False).astype(bool).to_numpy(dtype=bool)
 
     slices: list[tuple[np.ndarray, np.ndarray]] = []

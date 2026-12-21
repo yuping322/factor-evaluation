@@ -10,7 +10,7 @@ import numpy as np
 import pandas as pd
 from quant_core.evaluation import newey_west_tstat
 
-from factor_evaluation._validate import validate_float, validate_int
+from factor_evaluation._validate import validate_float, validate_int, validate_unique_axes
 from factor_evaluation.research import adjust_pvalues
 
 
@@ -298,7 +298,14 @@ def apply_screening_gates(
         reasons: list[str] = []
         warns: list[str] = []
 
-        if int(row.n_obs) < config.min_obs or int(row.n_years) < config.min_years:
+        n_obs_val = float(row.n_obs)
+        n_years_val = float(row.n_years)
+        if (
+            not math.isfinite(n_obs_val)
+            or not math.isfinite(n_years_val)
+            or n_obs_val < config.min_obs
+            or n_years_val < config.min_years
+        ):
             reasons.append("SHORT_HISTORY")
         if not math.isfinite(float(row.full_mean_ic)):
             reasons.append("NON_FINITE_IC")
@@ -368,9 +375,12 @@ def cluster_and_deduplicate(
     """Greedy correlation-based clustering to collapse parameter variants into independent families."""
     corr_threshold = validate_float(corr_threshold, "corr_threshold", min_exclusive=0.0, max_inclusive=1.0)
     min_periods = validate_int(min_periods, "min_periods", min_value=2)
+    validate_unique_axes(ic_matrix, "ic_matrix")
     df = screened_df.copy()
     if df.empty:
         return df
+    if not df["factor"].astype(str).is_unique:
+        raise ValueError("Duplicate factor names detected in cluster_and_deduplicate; factor names must be unique.")
 
     valid_cols = [f for f in df["factor"] if f in ic_matrix.columns]
     if not valid_cols:

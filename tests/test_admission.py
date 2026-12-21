@@ -595,3 +595,47 @@ def test_round7_tz_svd_and_batch_isolation() -> None:
     assert batch.results["disjoint"].route == "REJECT"
     assert batch.results["disjoint"].gates[0].name == "gate1_coverage"
     assert not batch.results["disjoint"].gates[0].passed
+
+
+def test_round8_final_contract_closure() -> None:
+    """Verify final contract closure: inf close with require_long_only=False, bool batch dir, placebo dupes, screening NaN/dupes."""
+    from dataclasses import asdict
+
+    import pytest
+
+    _, _, close, good_factor, _, elig = _make_persistent_panel(seed=959, n_dates=260, n_assets=30)
+    ret = close.pct_change(fill_method=None).iloc[1:]
+
+    # 1. close containing +inf rejected upfront even when require_long_only=False
+    c_inf = close.copy()
+    c_inf.iloc[10, 0] = np.inf
+    with pytest.raises(ValueError, match="infinite"):
+        fe.audit_factor_admission("c_inf", good_factor, c_inf, eligible=elig, require_long_only=False)
+    with pytest.raises(ValueError, match="infinite"):
+        fe.audit_factor_batch({"c_inf": good_factor}, c_inf, eligible=elig, require_long_only=False)
+
+    # 2. audit_factor_batch rejects bool in directions dict
+    with pytest.raises(ValueError, match="directions"):
+        fe.audit_factor_batch({"a": good_factor}, close, eligible=elig, directions={"a": True})  # type: ignore[dict-item]
+
+    # 3. placebo_test rejects duplicate observed_returns index
+    obs = ret.iloc[:, 0]
+    obs_dup = pd.concat([obs, obs.iloc[:1]])
+    with pytest.raises(ValueError, match="duplicate"):
+        fe.placebo_test(obs_dup, ret, elig.iloc[1:], ret.index[::20], n_trials=20)
+
+    # 4. screening: NaN n_obs degrades cleanly to SHORT_HISTORY; cluster_and_deduplicate rejects duplicate factors
+    ic_df = pd.DataFrame(
+        {"f1": np.random.default_rng(1).normal(0.02, 0.02, 100), "f2": np.random.default_rng(2).normal(0.02, 0.02, 100)},
+        index=close.index[:100],
+    )
+    r1 = fe.evaluate_factor_robustness(ic_df["f1"], factor_name="f1")
+    df_nan = pd.DataFrame([asdict(r1)])
+    df_nan["n_obs"] = np.nan
+    gated = fe.apply_screening_gates(df_nan)
+    assert gated.loc[0, "status"] == "REJECT"
+    assert "SHORT_HISTORY" in str(gated.loc[0, "reject_reasons"])
+
+    scr_dup = pd.concat([gated, gated], ignore_index=True)
+    with pytest.raises(ValueError, match="Duplicate"):
+        fe.cluster_and_deduplicate(ic_df, scr_dup, min_periods=20)
