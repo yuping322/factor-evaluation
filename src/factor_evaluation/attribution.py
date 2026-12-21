@@ -5,12 +5,18 @@ Pure NumPy/Pandas implementation with zero SciPy dependencies and 100% determini
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 import numpy as np
 import pandas as pd
 
-from factor_evaluation._validate import validate_float, validate_int, validate_unique_axes
+from factor_evaluation._validate import (
+    validate_and_reindex_eligible,
+    validate_float,
+    validate_int,
+    validate_unique_axes,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -49,6 +55,24 @@ def _zscore_1d(x: np.ndarray) -> np.ndarray:
     if sd <= 1e-12:
         return np.zeros_like(xc)
     return xc / sd
+
+
+def _const_safe_sharpe_and_t(vals: np.ndarray, periods_per_year: int) -> tuple[float, float, float]:
+    n = int(vals.size)
+    if n < 2:
+        return 0.0, 0.0, 0.0
+    mu = float(np.mean(vals))
+    sd = float(np.std(vals, ddof=1))
+    ann = mu * periods_per_year
+    if sd <= 1e-12:
+        if mu > 1e-12:
+            return math.inf, math.inf, ann
+        if mu < -1e-12:
+            return -math.inf, -math.inf, ann
+        return 0.0, 0.0, ann
+    t_stat = mu / (sd / math.sqrt(n))
+    sharpe = (mu / sd) * math.sqrt(periods_per_year)
+    return float(t_stat), float(sharpe), float(ann)
 
 
 def pure_factor_returns(
@@ -111,11 +135,7 @@ def pure_factor_returns(
         for s in style_names
     ]
     if eligible is not None:
-        elig_arr = (
-            eligible.reindex(index=common_dates, columns=common_assets, fill_value=False)
-            .astype(bool)
-            .to_numpy(dtype=bool)
-        )
+        elig_arr = validate_and_reindex_eligible(eligible, common_dates, common_assets, "eligible")
     else:
         elig_arr = np.ones((len(common_dates), len(common_assets)), dtype=bool)
     if weights is not None:
@@ -168,7 +188,19 @@ def pure_factor_returns(
             cols.append(_zscore_1d(s_mat[t, mask]))
         x_full = np.column_stack(cols)
         xw = x_full * sqrt_w[:, None]
+
+        # Detect factor collinearity with intercept + styles when ridge == 0 (unidentifiable slope)
         if ridge == 0.0:
+            if k_styles > 0:
+                x_ctrl = np.column_stack([xw[:, 0], xw[:, 2:]])
+                ctrl_coef = np.linalg.lstsq(x_ctrl, xw[:, 1], rcond=None)[0]
+                f_resid = xw[:, 1] - x_ctrl @ ctrl_coef
+                f_norm = float(np.linalg.norm(xw[:, 1]))
+                if f_norm <= 1e-12 or float(np.linalg.norm(f_resid)) / f_norm <= 1e-8:
+                    # Target factor is spanned by style controls; pure slope is unidentifiable.
+                    continue
+            if int(np.linalg.matrix_rank(xw)) < n_cols:
+                continue
             beta = np.linalg.lstsq(xw, yw, rcond=None)[0]
         else:
             xtx = xw.T @ xw
@@ -198,25 +230,15 @@ def pure_factor_returns(
     valid_raw = raw_s.dropna().to_numpy(dtype=np.float64)
     n_valid = int(valid_pure.size)
 
-    if n_valid >= 2:
-        p_mean = float(np.mean(valid_pure))
-        p_std = float(np.std(valid_pure, ddof=1))
-        pure_t = p_mean / (p_std / np.sqrt(n_valid)) if p_std > 1e-12 else 0.0
-        pure_sh = (p_mean / p_std) * np.sqrt(periods_per_year) if p_std > 1e-12 else 0.0
-        pure_ann = p_mean * periods_per_year
-    else:
-        pure_t = 0.0
-        pure_sh = 0.0
-        pure_ann = 0.0
+    pure_t, pure_sh, pure_ann = _const_safe_sharpe_and_t(valid_pure, periods_per_year)
+    _, raw_sh, _ = _const_safe_sharpe_and_t(valid_raw, periods_per_year)
 
-    if valid_raw.size >= 2:
-        r_mean = float(np.mean(valid_raw))
-        r_std = float(np.std(valid_raw, ddof=1))
-        raw_sh = (r_mean / r_std) * np.sqrt(periods_per_year) if r_std > 1e-12 else 0.0
+    if math.isfinite(pure_sh) and math.isfinite(raw_sh) and abs(raw_sh) > 1e-12:
+        retention = float(pure_sh / raw_sh)
+    elif pure_sh == raw_sh and math.isinf(pure_sh):
+        retention = 1.0
     else:
-        raw_sh = 0.0
-
-    retention = float(pure_sh / raw_sh) if abs(raw_sh) > 1e-12 else 0.0
+        retention = math.nan if math.isinf(pure_sh) or math.isinf(raw_sh) else 0.0
 
     return PureFactorReturnResult(
         pure_returns=pure_s,
@@ -294,9 +316,7 @@ def factor_crowding_metrics(
         else None
     )
     elig_arr = (
-        eligible.reindex(index=common_dates, columns=common_assets, fill_value=False)
-        .astype(bool)
-        .to_numpy(dtype=bool)
+        validate_and_reindex_eligible(eligible, common_dates, common_assets, "eligible")
         if eligible is not None
         else np.ones((len(common_dates), len(common_assets)), dtype=bool)
     )

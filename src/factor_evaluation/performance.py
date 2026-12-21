@@ -214,3 +214,126 @@ def summarize_portfolios(
         index=group_index,
         columns=list(PORTFOLIO_SUMMARY_COLUMNS),
     )
+
+
+def summarize_portfolios_extended(
+    path: PortfolioResult,
+    *,
+    periods_per_year: int = 252,
+    risk_free_annual: float = 0.0,
+    min_periods: int = 2,
+    lo_max_lags: int = 5,
+) -> pd.DataFrame:
+    """Extend ``summarize_portfolios`` with anti-ghost active Sharpe, Calmar, turnover, breakeven cost, and Lo (2002) SE."""
+    from factor_evaluation._math import norm_cdf
+
+    base = summarize_portfolios(
+        path,
+        periods_per_year=periods_per_year,
+        risk_free_annual=risk_free_annual,
+        min_periods=min_periods,
+    )
+    v_ppy = validate_int(periods_per_year, "periods_per_year", min_value=1)
+    v_rf = validate_float(risk_free_annual, "risk_free_annual")
+    v_lags = validate_int(lo_max_lags, "lo_max_lags", min_value=0)
+    rf_pp = v_rf / v_ppy
+    sqrt_p = math.sqrt(v_ppy)
+
+    n_groups = path.parameters.groups
+    active_periods_col = np.zeros(n_groups, dtype=np.int64)
+    active_ratio_col = np.full(n_groups, np.nan, dtype=np.float64)
+    active_sharpe_col = np.full(n_groups, np.nan, dtype=np.float64)
+    active_sharpe_reason: list[object] = [pd.NA] * n_groups
+    ann_turnover_col = np.full(n_groups, np.nan, dtype=np.float64)
+    calmar_col = np.full(n_groups, np.nan, dtype=np.float64)
+    breakeven_bps_col = np.full(n_groups, np.nan, dtype=np.float64)
+    lo_se_col = np.full(n_groups, np.nan, dtype=np.float64)
+    lo_t_col = np.full(n_groups, np.nan, dtype=np.float64)
+    lo_p_col = np.full(n_groups, np.nan, dtype=np.float64)
+
+    if not path.groups.empty and path.parameters.first_execution is not None:
+        for g_idx in range(n_groups):
+            g_num = g_idx + 1
+            gdf = path.groups.xs(g_num, level="group")
+            n_obs = int(base.loc[g_num, "n_periods"])
+            if n_obs <= 0:
+                active_sharpe_reason[g_idx] = "NO_PERIODS"
+                continue
+            held_mask = (gdf["n_held"].iloc[:n_obs].fillna(0).to_numpy(dtype=np.int64)) > 0
+            n_act = int(held_mask.sum())
+            active_periods_col[g_idx] = n_act
+            active_ratio_col[g_idx] = float(n_act / n_obs)
+
+            if len(gdf) >= n_obs + 1 and gdf["net_nav"].iloc[: n_obs + 1].notna().all():
+                u = np.empty(n_obs, dtype=np.float64)
+                net_nav = gdf["net_nav"].to_numpy(dtype=np.float64, copy=False)
+                u[0] = net_nav[1] - 1.0
+                if n_obs > 1:
+                    u[1:] = gdf["net_return"].iloc[2 : n_obs + 1].to_numpy(dtype=np.float64, copy=False)
+
+                if n_act < max(2, min_periods):
+                    active_sharpe_reason[g_idx] = "TOO_FEW_ACTIVE_PERIODS"
+                else:
+                    ua = u[held_mask]
+                    sd_a = float(np.std(ua, ddof=1))
+                    if sd_a < STD_TOL:
+                        active_sharpe_reason[g_idx] = "ZERO_VOLATILITY"
+                    else:
+                        active_sharpe_col[g_idx] = float(np.mean(ua - rf_pp) / sd_a * sqrt_p)
+
+                # Annualized two-way turnover & breakeven cost (bps per unit traded ratio)
+                traded_sum = float(base.loc[g_num, "traded_ratio_sum"])
+                gross_tot = float(base.loc[g_num, "gross_total_return"])
+                if math.isfinite(traded_sum) and n_obs > 0:
+                    ann_turnover_col[g_idx] = traded_sum * (float(v_ppy) / float(n_obs))
+                    if traded_sum > STD_TOL and math.isfinite(gross_tot):
+                        breakeven_bps_col[g_idx] = (gross_tot / traded_sum) * 10000.0
+
+                cagr_v = float(base.loc[g_num, "cagr"])
+                mdd_v = float(base.loc[g_num, "max_drawdown"])
+                if math.isfinite(cagr_v) and math.isfinite(mdd_v) and mdd_v < -STD_TOL:
+                    calmar_col[g_idx] = cagr_v / abs(mdd_v)
+
+                # Lo (2002) autocorrelation-adjusted Sharpe SE / t-stat / p-value
+                if n_obs >= max(5, min_periods) and np.all(np.isfinite(u)):
+                    ex = u - rf_pp
+                    sd_u = float(np.std(ex, ddof=1))
+                    if sd_u >= STD_TOL:
+                        sr_pp = float(np.mean(ex) / sd_u)
+                        eff_q = min(v_lags, n_obs - 2)
+                        centered = ex - float(np.mean(ex))
+                        denom_ac = float(np.dot(centered, centered))
+                        eta = 1.0
+                        if denom_ac > 0.0:
+                            for k in range(1, eff_q + 1):
+                                rho_k = float(np.dot(centered[k:], centered[:-k]) / denom_ac)
+                                eta += 2.0 * (1.0 - float(k) / float(eff_q + 1)) * rho_k
+                        eta = max(eta, 1e-6)
+                        # Approximate standard error of annualized Sharpe
+                        se_pp = math.sqrt(((1.0 + 0.5 * sr_pp * sr_pp) * eta) / float(n_obs))
+                        se_ann = se_pp * sqrt_p
+                        sr_ann = sr_pp * sqrt_p
+                        t_lo = sr_ann / se_ann if se_ann > STD_TOL else math.nan
+                        lo_se_col[g_idx] = se_ann
+                        lo_t_col[g_idx] = t_lo
+                        lo_p_col[g_idx] = (
+                            float(2.0 * (1.0 - norm_cdf(abs(t_lo))))
+                            if math.isfinite(t_lo)
+                            else math.nan
+                        )
+
+    ext = base.copy()
+    ext["active_periods"] = active_periods_col
+    ext["active_ratio"] = active_ratio_col
+    ext["active_sharpe"] = active_sharpe_col
+    ext["active_sharpe_reason"] = pd.Series(
+        active_sharpe_reason, index=ext.index, dtype="string"
+    )
+    ext["annualized_turnover"] = ann_turnover_col
+    ext["calmar"] = calmar_col
+    ext["breakeven_cost_bps"] = breakeven_bps_col
+    ext["lo_sharpe_se"] = lo_se_col
+    ext["lo_sharpe_tstat"] = lo_t_col
+    ext["lo_sharpe_pvalue"] = lo_p_col
+    return ext
+

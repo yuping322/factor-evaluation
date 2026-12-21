@@ -6,12 +6,25 @@ All cross-sectional operations operate strictly date-by-date (zero lookahead).
 
 from __future__ import annotations
 
+import math
+import warnings
 from dataclasses import dataclass
+from typing import Literal
 
 import numpy as np
 import pandas as pd
 
-from factor_evaluation._validate import validate_float, validate_int, validate_unique_axes
+from factor_evaluation._groups import (
+    STD_TOL,
+    average_rank_times_two,
+    is_constant_1d,
+)
+from factor_evaluation._validate import (
+    validate_and_reindex_eligible,
+    validate_float,
+    validate_int,
+    validate_unique_axes,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -94,11 +107,7 @@ def _align_factor_dict(
         arrays[name] = arr
 
     if eligible is not None:
-        elig_arr = (
-            eligible.reindex(index=common_dates, columns=common_assets, fill_value=False)
-            .astype(bool)
-            .to_numpy(dtype=bool, copy=False)
-        )
+        elig_arr = validate_and_reindex_eligible(eligible, common_dates, common_assets, "eligible")
     else:
         elig_arr = np.ones((len(common_dates), len(common_assets)), dtype=bool)
 
@@ -106,20 +115,8 @@ def _align_factor_dict(
 
 
 def _rank_row(x: np.ndarray) -> np.ndarray:
-    """Compute average-tie ranks for a 1-D finite float array."""
-    n = x.size
-    order = np.argsort(x, kind="mergesort")
-    sorted_x = x[order]
-    ranks = np.empty(n, dtype=np.float64)
-    i = 0
-    while i < n:
-        j = i + 1
-        while j < n and sorted_x[j] == sorted_x[i]:
-            j += 1
-        avg_rank = 0.5 * (i + j - 1) + 1.0
-        ranks[order[i:j]] = avg_rank
-        i = j
-    return ranks
+    """Compute average-tie ranks for a 1-D finite float array using shared _groups helper."""
+    return average_rank_times_two(x).astype(np.float64) * 0.5
 
 
 def _standardize_row(x: np.ndarray) -> np.ndarray:
@@ -127,7 +124,7 @@ def _standardize_row(x: np.ndarray) -> np.ndarray:
     mean = float(np.mean(x))
     xc = x - mean
     std = float(np.std(xc, ddof=0))
-    if std <= 1e-12:
+    if is_constant_1d(x) or std <= STD_TOL:
         return np.zeros_like(xc)
     return xc / std
 
@@ -272,7 +269,7 @@ def _mean_off_diag_abs_corr(corr_df: pd.DataFrame) -> float:
         return 0.0
     np.fill_diagonal(arr, np.nan)
     finite = np.abs(arr[np.isfinite(arr)])
-    return float(np.mean(finite)) if finite.size > 0 else 0.0
+    return float(np.mean(finite)) if finite.size > 0 else math.nan
 
 
 def orthogonalize_factors(
@@ -286,21 +283,12 @@ def orthogonalize_factors(
 ) -> OrthogonalizationResult:
     """Orthogonalize multiple factors strictly cross-sectionally on each date.
 
-    Parameters
-    ----------
-    factors:
-        Mapping of factor name -> DataFrame(index=dates, columns=assets).
-    eligible:
-        Optional boolean eligibility mask.
-    method:
-        ``"symmetric"`` (Löwdin symmetric orthogonalization, order-invariant) or
-        ``"sequential"`` (Gram-Schmidt residualization in ``order``).
-    order:
-        Factor ordering used when ``method == "sequential"``.
-    rank_transform:
-        If True, cross-sectionally rank-standardize factors before orthogonalizing.
-    min_cross_section:
-        Minimum jointly valid assets required to orthogonalize a date.
+    Fixes:
+    - Uses ``k + 1`` minimum degrees of freedom (allows valid ``3 factors x 4 stocks``).
+    - Reports ``NaN`` (not ``0.0``) for ``mean_abs_corr_after`` when no valid off-diag pairs exist.
+    - Detects rank-deficient / collinear factor matrices in Löwdin symmetric
+      orthogonalization and leaves unidentifiable cross-sections as ``NaN`` instead
+      of returning collinear columns.
     """
     min_cross_section = validate_int(min_cross_section, "min_cross_section", min_value=2)
     if method not in ("symmetric", "sequential"):
@@ -333,7 +321,8 @@ def orthogonalize_factors(
         for i in range(k):
             joint_mask &= np.isfinite(in_cube[i, t])
         m = int(np.sum(joint_mask))
-        if m < max(min_cross_section, k + 2):
+        # Need at least k + 1 points for k zero-mean factors to span k-dim subspace.
+        if m < max(min_cross_section, k + 1):
             continue
 
         z = np.empty((m, k), dtype=np.float64)
@@ -347,7 +336,10 @@ def orthogonalize_factors(
             # Löwdin symmetric orthogonalization: Z_orth = Z @ (Z^T Z / m)^(-1/2)
             gram = (z.T @ z) / float(m)
             eigvals, eigvecs = np.linalg.eigh(gram)
-            inv_sqrt = np.where(eigvals > 1e-8, 1.0 / np.sqrt(np.maximum(eigvals, 1e-8)), 0.0)
+            if float(np.min(eigvals)) <= 1e-8:
+                # Collinear / rank-deficient cross-section cannot be symmetrically orthogonalized.
+                continue
+            inv_sqrt = 1.0 / np.sqrt(eigvals)
             transform = eigvecs @ np.diag(inv_sqrt) @ eigvecs.T
             z_orth = z @ transform
         else:
@@ -386,35 +378,19 @@ def orthogonalize_factors(
     )
 
 
-def cluster_deduplicate(
-    factors: dict[str, pd.DataFrame],
-    *,
-    scores: dict[str, float] | None = None,
-    corr_threshold: float = 0.70,
-    eligible: pd.DataFrame | None = None,
-    method: str = "spearman",
-    min_cross_section: int = 10,
+def _greedy_cluster_dedup(
+    names: list[str],
+    corr_df: pd.DataFrame,
+    scores: dict[str, float] | None,
+    corr_threshold: float,
 ) -> ClusterDeduplicationResult:
-    """Deterministically deduplicate highly correlated factors by priority score.
-
-    Factors are ranked in descending order of ``scores`` (ties broken lexicographically
-    by name for 100% determinism). A candidate is dropped if its absolute cross-sectional
-    correlation with any already-kept factor is ``>= corr_threshold``.
-    """
-    corr_res = factor_correlation_matrix(
-        factors,
-        eligible=eligible,
-        method=method,
-        corr_threshold=corr_threshold,
-        min_cross_section=min_cross_section,
-    )
-    corr_df = corr_res.correlation_matrix
-    names = list(factors.keys())
-
+    """Shared greedy correlation-threshold deduplication used by both cross-section and IC modes."""
     if scores is not None:
+
         def _score_key(n: str) -> tuple[float, str]:
             val = float(scores.get(n, 0.0))
-            return (-val if np.isfinite(val) else float('inf'), n)
+            return (-val if np.isfinite(val) else float("inf"), n)
+
         priority = sorted(names, key=_score_key)
     else:
         priority = list(names)
@@ -447,6 +423,132 @@ def cluster_deduplicate(
     )
 
 
+def cluster_deduplicate(
+    factors: dict[str, pd.DataFrame] | pd.DataFrame,
+    *,
+    scores: dict[str, float] | None = None,
+    corr_threshold: float = 0.70,
+    eligible: pd.DataFrame | None = None,
+    method: str = "spearman",
+    min_cross_section: int = 10,
+    mode: Literal["cross_section", "ic_series"] = "cross_section",
+    min_periods: int = 5,
+) -> ClusterDeduplicationResult:
+    """Deterministically deduplicate highly correlated factors by priority score.
+
+    Parameters
+    ----------
+    mode:
+        - ``"cross_section"``: ``factors`` is a dict of wide ``(date x asset)`` panels.
+        - ``"ic_series"``: ``factors`` is a ``(date x factor_name)`` DataFrame of IC series.
+    """
+    corr_threshold = validate_float(
+        corr_threshold, "corr_threshold", min_exclusive=0.0, max_inclusive=1.0
+    )
+    if mode == "cross_section":
+        if not isinstance(factors, dict):
+            raise TypeError("mode='cross_section' expects factors as dict[str, pd.DataFrame].")
+        corr_res = factor_correlation_matrix(
+            factors,
+            eligible=eligible,
+            method=method,
+            corr_threshold=corr_threshold,
+            min_cross_section=min_cross_section,
+        )
+        return _greedy_cluster_dedup(
+            list(factors.keys()), corr_res.correlation_matrix, scores, corr_threshold
+        )
+    if mode == "ic_series":
+        if not isinstance(factors, pd.DataFrame):
+            raise TypeError("mode='ic_series' expects factors as a DataFrame of IC series.")
+        if method not in ("spearman", "pearson"):
+            raise ValueError(f"method must be 'spearman' or 'pearson', got {method!r}")
+        v_min = validate_int(min_periods, "min_periods", min_value=2)
+        names = list(factors.columns)
+        if not names:
+            return ClusterDeduplicationResult((), (), {}, pd.DataFrame(), corr_threshold)
+        corr_df = factors.corr(method=method, min_periods=v_min)
+        return _greedy_cluster_dedup(names, corr_df, scores, corr_threshold)
+    raise ValueError(f"mode must be 'cross_section' or 'ic_series', got {mode!r}.")
+
+
+def tail_crash_correlation(
+    returns_a: pd.Series,
+    returns_b: pd.Series | None = None,
+    *,
+    market_returns: pd.Series | None = None,
+    tail_quantile: float = 0.05,
+    min_tail_obs: int = 5,
+) -> dict[str, float]:
+    """Compare factor/strategy correlation during market tail crashes vs normal days.
+
+    If ``returns_b`` is ``None``, measures downside tail beta/correlation against
+    ``market_returns`` (required in that case). Otherwise computes correlation
+    between ``returns_a`` and ``returns_b`` on left-tail days defined by
+    ``market_returns`` (or ``returns_a`` when ``market_returns`` is omitted).
+    """
+    q = validate_float(tail_quantile, "tail_quantile", min_exclusive=0.0, max_inclusive=0.5)
+    min_obs = validate_int(min_tail_obs, "min_tail_obs", min_value=2)
+    if returns_b is None and market_returns is None:
+        raise ValueError("Provide either returns_b or market_returns.")
+    b_series = market_returns if returns_b is None else returns_b
+    ref_series = market_returns if market_returns is not None else returns_a
+    assert b_series is not None and ref_series is not None
+
+    df = pd.concat(
+        [returns_a.rename("a"), b_series.rename("b"), ref_series.rename("ref")],
+        axis=1,
+    ).dropna()
+    if len(df) < max(min_obs * 2, 10):
+        return {
+            "n_obs": float(len(df)),
+            "n_tail": 0.0,
+            "full_corr": math.nan,
+            "normal_corr": math.nan,
+            "tail_corr": math.nan,
+            "tail_corr_delta": math.nan,
+            "tail_threshold": math.nan,
+        }
+
+    thresh = float(np.quantile(df["ref"].to_numpy(dtype=np.float64), q))
+    tail_mask = (df["ref"] <= thresh).to_numpy()
+    norm_mask = ~tail_mask
+    a_arr = df["a"].to_numpy(dtype=np.float64)
+    b_arr = df["b"].to_numpy(dtype=np.float64)
+
+    def _pearson_safe(x: np.ndarray, y: np.ndarray) -> float:
+        if x.size < 2 or is_constant_1d(x) or is_constant_1d(y):
+            return math.nan
+        dx = x - float(np.mean(x))
+        dy = y - float(np.mean(y))
+        den = math.sqrt(float(np.dot(dx, dx) * np.dot(dy, dy)))
+        return float(np.clip(np.dot(dx, dy) / den, -1.0, 1.0)) if den > 0.0 else math.nan
+
+    full_c = _pearson_safe(a_arr, b_arr)
+    tail_c = (
+        _pearson_safe(a_arr[tail_mask], b_arr[tail_mask])
+        if int(tail_mask.sum()) >= min_obs
+        else math.nan
+    )
+    norm_c = (
+        _pearson_safe(a_arr[norm_mask], b_arr[norm_mask])
+        if int(norm_mask.sum()) >= min_obs
+        else math.nan
+    )
+    delta = (
+        tail_c - norm_c if math.isfinite(tail_c) and math.isfinite(norm_c) else math.nan
+    )
+    return {
+        "n_obs": float(len(df)),
+        "n_tail": float(int(tail_mask.sum())),
+        "full_corr": full_c,
+        "normal_corr": norm_c,
+        "tail_corr": tail_c,
+        "tail_corr_delta": delta,
+        "tail_threshold": thresh,
+    }
+
+
 def cluster_capped_weights(
     factor_weights: dict[str, float],
     cluster_map: dict[str, str],
@@ -455,12 +557,20 @@ def cluster_capped_weights(
 ) -> ClusterWeightResult:
     """Project non-negative factor weights onto the simplex with hard cluster caps.
 
-    Preserves relative weights within each cluster and iteratively redistributes
-    excess weight from capped clusters to uncapped clusters until convergence.
+    .. deprecated:: 1.1.0
+        Moved to ``alpha_governor.allocator.weights.cluster_capped_weights``.
     """
+    warnings.warn(
+        "factor_evaluation.orthogonality.cluster_capped_weights is deprecated and will be "
+        "removed in a future release; use alpha_governor.allocator.weights.cluster_capped_weights.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
     if not factor_weights:
         raise ValueError("factor_weights must be non-empty")
-    max_cluster_weight = validate_float(max_cluster_weight, "max_cluster_weight", min_exclusive=0.0, max_inclusive=1.0)
+    max_cluster_weight = validate_float(
+        max_cluster_weight, "max_cluster_weight", min_exclusive=0.0, max_inclusive=1.0
+    )
 
     missing = [f for f in factor_weights if f not in cluster_map]
     if missing:
@@ -499,7 +609,9 @@ def cluster_capped_weights(
     capped: set[str] = set()
 
     for _ in range(n_clusters + 2):
-        over = [c for c, w in c_weights.items() if c not in capped and w > max_cluster_weight + 1e-12]
+        over = [
+            c for c, w in c_weights.items() if c not in capped and w > max_cluster_weight + 1e-12
+        ]
         if not over:
             break
         for c in over:
@@ -515,7 +627,6 @@ def cluster_capped_weights(
             for c in uncapped:
                 c_weights[c] = remaining_budget / len(uncapped)
 
-    # Distribute each cluster's weight back to its member factors proportionally
     out_weights: dict[str, float] = {}
     for c, members in clusters.items():
         member_sum = sum(raw[f] for f in members)
@@ -543,4 +654,5 @@ __all__ = [
     "cluster_deduplicate",
     "factor_correlation_matrix",
     "orthogonalize_factors",
+    "tail_crash_correlation",
 ]

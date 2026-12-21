@@ -39,6 +39,182 @@ from factor_evaluation.results import (
 _TERMINAL_REASONS: frozenset[str] = frozenset({"MISSING_HELD_RETURN", "INSOLVENT", "TERMINATED"})
 
 
+def _project_capped_weights(
+    raw_w: np.ndarray,
+    *,
+    max_weight: float | None = None,
+    industry_codes: np.ndarray | None = None,
+    max_industry_weight: float | None = None,
+) -> np.ndarray:
+    """Iteratively cap single-name and/or industry weights onto the unit simplex."""
+    w = np.maximum(raw_w.astype(np.float64, copy=True), 0.0)
+    total = float(w.sum())
+    if total <= 0.0:
+        return np.zeros_like(w)
+    w /= total
+    if max_weight is None and max_industry_weight is None:
+        return w
+
+    # Iterative water-filling projection for single-name and industry caps
+    active_mask = w > 0.0
+    n_active = int(active_mask.sum())
+    if n_active == 0:
+        return np.zeros_like(w)
+
+    eff_max_w = max_weight
+    if eff_max_w is not None and n_active * eff_max_w < 1.0 - 1e-12:
+        # Infeasible single-name cap: stay under cap and hold residual cash.
+        out = np.where(active_mask, eff_max_w, 0.0)
+        return out
+
+    for _ in range(32):
+        changed = False
+        if max_industry_weight is not None and industry_codes is not None:
+            cats = np.unique(industry_codes[w > 0.0])
+            for c in cats:
+                cm = (industry_codes == c) & (w > 0.0)
+                cw = float(w[cm].sum())
+                if cw > max_industry_weight + 1e-12:
+                    w[cm] *= max_industry_weight / cw
+                    changed = True
+            excess = 1.0 - float(w.sum())
+            if excess > 1e-12:
+                # Redistribute to uncapped industries
+                uncapped = np.zeros_like(w, dtype=bool)
+                for c in cats:
+                    cm = (industry_codes == c) & (w > 0.0)
+                    if float(w[cm].sum()) < max_industry_weight - 1e-12:
+                        uncapped |= cm
+                usum = float(w[uncapped].sum())
+                if usum > 1e-12:
+                    w[uncapped] += excess * (w[uncapped] / usum)
+        if eff_max_w is not None:
+            over = w > eff_max_w + 1e-12
+            if np.any(over):
+                excess = float((w[over] - eff_max_w).sum())
+                w[over] = eff_max_w
+                under = (w > 0.0) & (~over) & (w < eff_max_w - 1e-12)
+                usum = float(w[under].sum())
+                if usum > 1e-12:
+                    w[under] += excess * (w[under] / usum)
+                changed = True
+        if not changed:
+            break
+    return w
+
+
+def _compute_target_weights(
+    members_g: np.ndarray,
+    *,
+    weighting: Literal["equal", "cap", "sqrt_cap"],
+    cap_row: np.ndarray | None,
+    max_weight: float | None,
+    ind_row: np.ndarray | None,
+    max_industry_weight: float | None,
+    buy_block_row: np.ndarray | None,
+    sell_block_row: np.ndarray | None,
+    a_pre: np.ndarray,
+    v_pre: float,
+    rank_buffer: int,
+    factor_row: np.ndarray,
+    elig_row: np.ndarray,
+) -> np.ndarray:
+    """Compute target weights supporting weighting, caps, blocked trades, and rank buffer."""
+    n_cols = members_g.size
+    eff_members = members_g.copy()
+
+    # Apply sticky rank buffer: retain currently held assets slightly outside group boundary.
+    if rank_buffer > 0 and np.any(a_pre > 0.0):
+        valid_u = elig_row & np.isfinite(factor_row)
+        u_idx = np.flatnonzero(valid_u)
+        if u_idx.size > 0:
+            order = u_idx[np.argsort(factor_row[u_idx], kind="mergesort")]
+            ranks = np.empty(n_cols, dtype=np.int64)
+            ranks.fill(-1)
+            ranks[order] = np.arange(u_idx.size, dtype=np.int64)
+            grp_ranks = ranks[members_g]
+            if grp_ranks.size > 0:
+                lo_r = int(grp_ranks.min())
+                hi_r = int(grp_ranks.max())
+                keep_buf = (
+                    (a_pre > 0.0)
+                    & valid_u
+                    & (ranks >= lo_r - rank_buffer)
+                    & (ranks <= hi_r + rank_buffer)
+                )
+                eff_members = eff_members | keep_buf
+
+    # Base weights before blocking
+    if weighting == "equal":
+        raw_w = np.where(eff_members, 1.0, 0.0)
+    elif weighting == "cap":
+        assert cap_row is not None
+        cv = np.where(eff_members & np.isfinite(cap_row) & (cap_row > 0.0), cap_row, 0.0)
+        raw_w = cv
+    elif weighting == "sqrt_cap":
+        assert cap_row is not None
+        cv = np.where(eff_members & np.isfinite(cap_row) & (cap_row > 0.0), np.sqrt(cap_row), 0.0)
+        raw_w = cv
+    else:
+        raise ValueError(f"Unsupported weighting={weighting!r}.")
+
+    prev_w = a_pre / v_pre if v_pre > 0.0 else np.zeros(n_cols, dtype=np.float64)
+
+    # Exclude buy-blocked names from NEW purchases (prev_w <= 0).
+    if buy_block_row is not None and v_pre > 0.0:
+        new_buy_blocked = buy_block_row & (prev_w <= 0.0)
+        raw_w = np.where(new_buy_blocked, 0.0, raw_w)
+
+    target_w = _project_capped_weights(
+        raw_w,
+        max_weight=max_weight,
+        industry_codes=ind_row,
+        max_industry_weight=max_industry_weight,
+    )
+
+    # Strengthen buy_blocked: also prevent increasing weight on existing buy-blocked holdings.
+    if buy_block_row is not None and v_pre > 0.0:
+        capped_buy = buy_block_row & (target_w > prev_w)
+        if np.any(capped_buy):
+            target_w = target_w.copy()
+            excess = float((target_w[capped_buy] - prev_w[capped_buy]).sum())
+            target_w[capped_buy] = prev_w[capped_buy]
+            free_buy = (~buy_block_row) & (target_w > 0.0)
+            fsum = float(target_w[free_buy].sum())
+            if fsum > 0.0 and excess > 0.0:
+                if max_weight is None:
+                    target_w[free_buy] += excess * (target_w[free_buy] / fsum)
+                else:
+                    # Respect max_weight during redistribution
+                    rem = excess
+                    for _ in range(16):
+                        room = np.where(free_buy, np.maximum(0.0, max_weight - target_w), 0.0)
+                        cand = room > 1e-12
+                        if not np.any(cand) or rem <= 1e-12:
+                            break
+                        base_s = float(target_w[cand].sum())
+                        add = np.minimum(room[cand], rem * (target_w[cand] / base_s))
+                        target_w[cand] += add
+                        rem -= float(add.sum())
+
+    # Enforce sell-blocked names: target weight cannot drop below current pre-trade weight.
+    if sell_block_row is not None and v_pre > 0.0:
+        floors = np.where(sell_block_row & (prev_w > 0.0), prev_w, 0.0)
+        locked = floors > target_w
+        if np.any(locked):
+            locked_sum = float(floors[locked].sum())
+            free = (~locked) & (target_w > 0.0)
+            target_w = target_w.copy()
+            target_w[locked] = floors[locked]
+            rem = max(0.0, 1.0 - locked_sum)
+            fsum = float(target_w[free].sum())
+            if fsum > 0.0:
+                target_w[free] *= rem / fsum
+            else:
+                target_w[free] = 0.0
+    return target_w
+
+
 def factor_portfolios(
     factor: pd.DataFrame,
     *,
@@ -52,8 +228,21 @@ def factor_portfolios(
     benchmark_returns: pd.Series,
     buy_cost_bps: float,
     sell_cost_bps: float,
+    weighting: Literal["equal", "cap", "sqrt_cap"] = "equal",
+    market_cap: pd.DataFrame | None = None,
+    max_weight: float | None = None,
+    industry: pd.DataFrame | None = None,
+    max_industry_weight: float | None = None,
+    buy_blocked: pd.DataFrame | None = None,
+    sell_blocked: pd.DataFrame | None = None,
+    rank_buffer: int = 0,
 ) -> PortfolioResult:
-    """Construct independent long-only equal-weight group portfolios and daily paths."""
+    """Construct independent long-only group portfolios and daily paths.
+
+    When all optional real-world constraint arguments remain at their defaults
+    (``weighting='equal'``, caps/blocks ``None``, ``rank_buffer=0``), output is
+    bit-exact with the canonical equal-weight reference contract.
+    """
     # 1. Validate scalar parameters
     v_entry_shift = validate_int(entry_shift, "entry_shift", min_value=0)
     v_groups = validate_int(groups, "groups", min_value=2)
@@ -63,6 +252,25 @@ def factor_portfolios(
     v_sell_bps = validate_float(
         sell_cost_bps, "sell_cost_bps", min_value=0.0, max_exclusive=10000.0
     )
+    if weighting not in ("equal", "cap", "sqrt_cap"):
+        raise ValueError(f"weighting must be 'equal', 'cap', or 'sqrt_cap', got {weighting!r}.")
+    if weighting in ("cap", "sqrt_cap") and market_cap is None:
+        raise ValueError(f"weighting={weighting!r} requires market_cap.")
+    v_max_weight = (
+        validate_float(max_weight, "max_weight", min_exclusive=0.0, max_inclusive=1.0)
+        if max_weight is not None
+        else None
+    )
+    v_max_ind_weight = (
+        validate_float(
+            max_industry_weight, "max_industry_weight", min_exclusive=0.0, max_inclusive=1.0
+        )
+        if max_industry_weight is not None
+        else None
+    )
+    if v_max_ind_weight is not None and industry is None:
+        raise ValueError("max_industry_weight requires industry.")
+    v_rank_buf = validate_int(rank_buffer, "rank_buffer", min_value=0)
 
     # 2. Validate axes
     dates, symbols = validate_wide_frame_axes(factor, "factor")
@@ -78,11 +286,39 @@ def factor_portfolios(
     elig_arr = validate_eligible_frame(eligible, "eligible")
     bench_arr = validate_benchmark_series(benchmark_returns, dates, "benchmark_returns")
 
+    cap_arr: np.ndarray | None = None
+    if market_cap is not None:
+        validate_aligned_axes(factor, market_cap, "factor", "market_cap")
+        cap_arr = validate_numeric_frame(market_cap, "market_cap")
+
+    ind_arr: np.ndarray | None = None
+    if industry is not None:
+        validate_aligned_axes(factor, industry, "factor", "industry")
+        ind_arr = industry.astype(object).fillna("__MISSING__").to_numpy(dtype=object)
+
+    buy_blk_arr: np.ndarray | None = None
+    if buy_blocked is not None:
+        validate_aligned_axes(factor, buy_blocked, "factor", "buy_blocked")
+        buy_blk_arr = validate_eligible_frame(buy_blocked, "buy_blocked")
+
+    sell_blk_arr: np.ndarray | None = None
+    if sell_blocked is not None:
+        validate_aligned_axes(factor, sell_blocked, "factor", "sell_blocked")
+        sell_blk_arr = validate_eligible_frame(sell_blocked, "sell_blocked")
+
+    use_custom_weights = (
+        weighting != "equal"
+        or v_max_weight is not None
+        or v_max_ind_weight is not None
+        or buy_blk_arr is not None
+        or sell_blk_arr is not None
+        or v_rank_buf > 0
+    )
+
     n_dates, n_cols = factor_arr.shape
     end_date = dates[-1]
     dates_ns = dates.to_numpy(dtype="datetime64[ns]", copy=False)
     symbol_names = np.array([str(s) for s in symbols], dtype=object)
-    # Deterministic ascending symbol sort order for rebalances and issues indices
     sorted_sym_order = np.argsort(symbol_names, kind="mergesort")
     sorted_sym_names = symbol_names[sorted_sym_order]
 
@@ -299,8 +535,25 @@ def factor_portfolios(
                     g_reason[pos_row] = "NO_SELECTION"
                 elif n_sel < v_min_members:
                     g_reason[pos_row] = "BELOW_MIN_MEMBERS"
-                else:
+                elif not use_custom_weights:
                     target_w[members_g] = 1.0 / n_sel
+                else:
+                    dec_pos_cur = exec_to_dec[idx]
+                    target_w = _compute_target_weights(
+                        members_g,
+                        weighting=weighting,
+                        cap_row=cap_arr[dec_pos_cur] if cap_arr is not None else None,
+                        max_weight=v_max_weight,
+                        ind_row=ind_arr[dec_pos_cur] if ind_arr is not None else None,
+                        max_industry_weight=v_max_ind_weight,
+                        buy_block_row=buy_blk_arr[idx] if buy_blk_arr is not None else None,
+                        sell_block_row=sell_blk_arr[idx] if sell_blk_arr is not None else None,
+                        a_pre=a_pre,
+                        v_pre=v_pre,
+                        rank_buffer=v_rank_buf,
+                        factor_row=factor_arr[dec_pos_cur],
+                        elig_row=elig_arr[dec_pos_cur],
+                    )
 
                 settled = solve_rebalance(a_pre, cash_prev, target_w, buy_rate, sell_rate)
                 z_val = settled.post_value_total
@@ -513,3 +766,259 @@ def factor_portfolios(
         relative=relative_df,
         issues=issues_df,
     )
+
+
+def build_pool_benchmarks(
+    asset_returns: pd.DataFrame,
+    eligible: pd.DataFrame,
+    *,
+    market_cap: pd.DataFrame | None = None,
+) -> pd.DataFrame:
+    """Build daily pool benchmark return series (equal-weight and optional lagged cap-weight)."""
+    dates, _ = validate_wide_frame_axes(asset_returns, "asset_returns")
+    validate_wide_frame_axes(eligible, "eligible")
+    validate_aligned_axes(asset_returns, eligible, "asset_returns", "eligible")
+    r_arr = validate_numeric_frame(asset_returns, "asset_returns", min_value=-1.0)
+    e_arr = validate_eligible_frame(eligible, "eligible")
+
+    mask_ew = e_arr & np.isfinite(r_arr)
+    cnt_ew = mask_ew.sum(axis=1)
+    ew = np.full(len(dates), np.nan, dtype=np.float64)
+    has_ew = cnt_ew > 0
+    ew[has_ew] = np.where(mask_ew[has_ew], r_arr[has_ew], 0.0).sum(axis=1) / cnt_ew[has_ew]
+
+    data: dict[str, np.ndarray] = {"equal_weight": ew}
+
+    if market_cap is not None:
+        validate_wide_frame_axes(market_cap, "market_cap")
+        validate_aligned_axes(asset_returns, market_cap, "asset_returns", "market_cap")
+        # Lag market cap by 1 bar so weights are strictly known prior to day t's return.
+        cap_lag = market_cap.shift(1).to_numpy(dtype=np.float64, copy=True)
+        mask_cw = mask_ew & np.isfinite(cap_lag) & (cap_lag > 0.0)
+        w_sum = np.where(mask_cw, cap_lag, 0.0).sum(axis=1)
+        cw = np.full(len(dates), np.nan, dtype=np.float64)
+        has_cw = w_sum > 0.0
+        cw[has_cw] = (
+            np.where(mask_cw[has_cw], cap_lag[has_cw] * r_arr[has_cw], 0.0).sum(axis=1)
+            / w_sum[has_cw]
+        )
+        data["cap_weight"] = cw
+
+    return pd.DataFrame(data, index=dates)
+
+
+def decompose_active_return(
+    portfolio_returns: pd.Series,
+    market_returns: pd.Series,
+    pool_returns: pd.Series,
+    *,
+    periods_per_year: int = 252,
+) -> dict[str, float]:
+    """Decompose total active return (portfolio - market) into pool beta and selection alpha."""
+    v_ppy = validate_int(periods_per_year, "periods_per_year", min_value=1)
+    aligned = pd.concat(
+        [
+            portfolio_returns.rename("port"),
+            market_returns.rename("mkt"),
+            pool_returns.rename("pool"),
+        ],
+        axis=1,
+    ).dropna()
+    n = int(len(aligned))
+    if n == 0:
+        return {
+            "n_obs": 0.0,
+            "total_active_ann": math.nan,
+            "pool_beta_ann": math.nan,
+            "stock_selection_ann": math.nan,
+            "total_active_cum": math.nan,
+            "pool_beta_cum": math.nan,
+            "stock_selection_cum": math.nan,
+            "selection_hit_rate": math.nan,
+            "pool_beta_hit_rate": math.nan,
+        }
+
+    port = aligned["port"].to_numpy(dtype=np.float64)
+    mkt = aligned["mkt"].to_numpy(dtype=np.float64)
+    pool = aligned["pool"].to_numpy(dtype=np.float64)
+
+    total_act = port - mkt
+    pool_beta = pool - mkt
+    selection = port - pool
+
+    return {
+        "n_obs": float(n),
+        "total_active_ann": float(np.mean(total_act) * v_ppy),
+        "pool_beta_ann": float(np.mean(pool_beta) * v_ppy),
+        "stock_selection_ann": float(np.mean(selection) * v_ppy),
+        "total_active_cum": float(np.prod(1.0 + port) - np.prod(1.0 + mkt)),
+        "pool_beta_cum": float(np.prod(1.0 + pool) - np.prod(1.0 + mkt)),
+        "stock_selection_cum": float(np.prod(1.0 + port) - np.prod(1.0 + pool)),
+        "selection_hit_rate": float(np.mean(selection > 0.0)),
+        "pool_beta_hit_rate": float(np.mean(pool_beta > 0.0)),
+    }
+
+
+def evaluate_rebalance_phases(
+    factor: pd.DataFrame,
+    *,
+    asset_returns: pd.DataFrame,
+    eligible: pd.DataFrame,
+    horizon: int,
+    entry_shift: int = 0,
+    groups: int = 5,
+    min_members: int = 1,
+    direction: Literal["high", "low"] = "high",
+    benchmark_returns: pd.Series,
+    buy_cost_bps: float = 0.0,
+    sell_cost_bps: float = 0.0,
+    phases: list[int] | tuple[int, ...] | None = None,
+    periods_per_year: int = 252,
+    min_periods: int = 2,
+    **portfolio_kwargs: object,
+) -> pd.DataFrame:
+    """Evaluate portfolio performance across calendar rebalance start-date phases."""
+    from factor_evaluation.performance import summarize_portfolios
+
+    v_h = validate_int(horizon, "horizon", min_value=1)
+    v_groups = validate_int(groups, "groups", min_value=2)
+    v_dir = validate_direction(direction)
+    sel_group = v_groups if v_dir == "high" else 1
+
+    if phases is None:
+        if v_h <= 5:
+            phase_list = list(range(v_h))
+        else:
+            phase_list = sorted({int(round(x)) for x in np.linspace(0, v_h - 1, num=5)})
+    else:
+        phase_list = [validate_int(p, "phase", min_value=0) for p in phases]
+
+    rows: list[dict[str, float | int]] = []
+    dates = factor.index
+    for p in phase_list:
+        dec = dates[p::v_h]
+        if len(dec) == 0:
+            continue
+        pf = factor_portfolios(
+            factor,
+            asset_returns=asset_returns,
+            eligible=eligible,
+            decision_dates=dec,
+            entry_shift=entry_shift,
+            groups=v_groups,
+            min_members=min_members,
+            direction=v_dir,
+            benchmark_returns=benchmark_returns,
+            buy_cost_bps=buy_cost_bps,
+            sell_cost_bps=sell_cost_bps,
+            **portfolio_kwargs,  # type: ignore[arg-type]
+        )
+        summ = summarize_portfolios(
+            pf,
+            periods_per_year=periods_per_year,
+            risk_free_annual=0.0,
+            min_periods=min_periods,
+        )
+        row = summ.loc[sel_group]
+        rows.append(
+            {
+                "phase": int(p),
+                "cagr": float(row["cagr"]),
+                "sharpe": float(row["sharpe"]),
+                "max_drawdown": float(row["max_drawdown"]),
+                "total_return": float(row["total_return"]),
+                "information_ratio": float(row["information_ratio"]),
+            }
+        )
+    return pd.DataFrame(
+        rows,
+        columns=["phase", "cagr", "sharpe", "max_drawdown", "total_return", "information_ratio"],
+    )
+
+
+def stress_test_portfolios(
+    factor: pd.DataFrame,
+    *,
+    asset_returns: pd.DataFrame,
+    eligible: pd.DataFrame,
+    decision_dates: pd.DatetimeIndex,
+    entry_shift: int = 0,
+    groups: int = 5,
+    min_members: int = 1,
+    direction: Literal["high", "low"] = "high",
+    benchmark_returns: pd.Series,
+    cost_multipliers: tuple[float, ...] = (1.0, 2.0, 3.0),
+    base_buy_cost_bps: float = 10.0,
+    base_sell_cost_bps: float = 15.0,
+    entry_shifts: tuple[int, ...] | None = None,
+    periods_per_year: int = 252,
+    min_periods: int = 2,
+    **portfolio_kwargs: object,
+) -> pd.DataFrame:
+    """Run a cost-multiplier and execution-delay stress grid for the selected group."""
+    from factor_evaluation.performance import summarize_portfolios
+
+    v_groups = validate_int(groups, "groups", min_value=2)
+    v_dir = validate_direction(direction)
+    sel_group = v_groups if v_dir == "high" else 1
+    v_base_buy = validate_float(base_buy_cost_bps, "base_buy_cost_bps", min_value=0.0)
+    v_base_sell = validate_float(base_sell_cost_bps, "base_sell_cost_bps", min_value=0.0)
+    shifts = (validate_int(entry_shift, "entry_shift", min_value=0),) if entry_shifts is None else tuple(
+        validate_int(s, "entry_shift", min_value=0) for s in entry_shifts
+    )
+
+    rows: list[dict[str, float | int]] = []
+    for sh in shifts:
+        for mult in cost_multipliers:
+            v_mult = validate_float(mult, "cost_multiplier", min_value=0.0)
+            buy_bps = v_base_buy * v_mult
+            sell_bps = v_base_sell * v_mult
+            pf = factor_portfolios(
+                factor,
+                asset_returns=asset_returns,
+                eligible=eligible,
+                decision_dates=decision_dates,
+                entry_shift=sh,
+                groups=v_groups,
+                min_members=min_members,
+                direction=v_dir,
+                benchmark_returns=benchmark_returns,
+                buy_cost_bps=buy_bps,
+                sell_cost_bps=sell_bps,
+                **portfolio_kwargs,  # type: ignore[arg-type]
+            )
+            summ = summarize_portfolios(
+                pf,
+                periods_per_year=periods_per_year,
+                risk_free_annual=0.0,
+                min_periods=min_periods,
+            )
+            row = summ.loc[sel_group]
+            rows.append(
+                {
+                    "cost_multiplier": float(v_mult),
+                    "buy_cost_bps": float(buy_bps),
+                    "sell_cost_bps": float(sell_bps),
+                    "entry_shift": int(sh),
+                    "cagr": float(row["cagr"]),
+                    "sharpe": float(row["sharpe"]),
+                    "max_drawdown": float(row["max_drawdown"]),
+                    "total_return": float(row["total_return"]),
+                    "cost_drag": float(row["cost_drag"]),
+                }
+            )
+    return pd.DataFrame(
+        rows,
+        columns=[
+            "cost_multiplier",
+            "buy_cost_bps",
+            "sell_cost_bps",
+            "entry_shift",
+            "cagr",
+            "sharpe",
+            "max_drawdown",
+            "total_return",
+            "cost_drag",
+        ],
+    )
+

@@ -109,14 +109,14 @@ P = X 且未来收益有值
 members = eligible & factor.notna()
 n = count(members)
 labels = all_missing
-if n >= G and population_std(factor[members]) >= 1e-15:
+if n >= G and population_std(factor[members]) > 1e-15 * max(1.0, abs(mean(factor[members]))) and min(factor[members]) < max(factor[members]):
     r2 = 2 * average_rank(factor[members])     # 最小值秩为 1
     labels[members] = 1 + ((r2 - 1) * G) // (2 * n)
 ```
 
 例如，`[1,2,2,3]` 分两组产生 `[1,2,2,2]`，因为中间并列值的平均秩为 2.5，恰好在边界时归入上组。`[1,1,1,1]` 不分组。`[1,…,10]` 分五组时每组两只。同步重排列不改变成员。对于二元或高度离散信号，空组本身就是有效诊断，不自动修补。
 
-对配对样本的退化检查使用原始数值的总体标准差，低于 `1e-15` 则两种相关方法均无效。即使因子全样本可分组，配对子集仍可能退化。反过来，当日标的收益完全相等时，IC 缺失而有效组的收益相等，价差应为 0。
+对配对样本的退化检查使用原始数值的总体标准差及极差：若 `population_std(x) <= 1e-15 * max(1.0, |mean(x)|)` 或 `min(x) == max(x)`（与 `_groups.is_constant_1d` 一致），则两种相关方法均无效并记 `CONSTANT_INPUT`。即使因子全样本可分组，配对子集仍可能退化。反过来，当日标的收益完全相等时，IC 缺失而有效组的收益相等，价差应为 0。
 
 ### 完整表定义
 

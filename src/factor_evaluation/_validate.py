@@ -75,6 +75,29 @@ def validate_direction(value: Any) -> Literal["high", "low"]:
     return value  # type: ignore[return-value]
 
 
+_NS_MIN = pd.Timestamp.min
+_NS_MAX = pd.Timestamp.max
+
+
+def _check_ns_bounds(index: pd.DatetimeIndex, name: str) -> None:
+    """Reject timestamps outside int64 nanosecond range before converting to datetime64[ns]."""
+    if len(index) == 0:
+        return
+    # Compare safely using Python/object timestamps or unit-aware Timestamp bounds.
+    # For coarse units (s, ms, us), pandas compares directly without ns wraparound.
+    unit = index.unit
+    if unit == "ns":
+        return
+    min_val = index.min()
+    max_val = index.max()
+    # Convert endpoints to Python datetime for overflow-proof comparison when needed.
+    if min_val < _NS_MIN or max_val > _NS_MAX:
+        raise ValueError(
+            f"Parameter '{name}' contains out-of-bounds timestamps for nanosecond resolution "
+            f"(allowed [{_NS_MIN.date().isoformat()}, {_NS_MAX.date().isoformat()}])."
+        )
+
+
 def validate_date_index(index: Any, name: str) -> pd.DatetimeIndex:
     """Validate a non-empty, tz-naive, unique, strictly increasing daily DatetimeIndex."""
     if not isinstance(index, pd.DatetimeIndex):
@@ -95,6 +118,7 @@ def validate_date_index(index: Any, name: str) -> pd.DatetimeIndex:
         raise ValueError(
             f"Parameter '{name}' date index must be daily (zero time-of-day components)."
         )
+    _check_ns_bounds(index, name)
     return pd.DatetimeIndex(index.to_numpy(dtype="datetime64[ns]", copy=True), name="date")
 
 
@@ -130,7 +154,17 @@ def validate_aligned_axes(
     other_name: str,
 ) -> None:
     """Verify exact index and column alignment (including order) between two DataFrames."""
-    if not reference.index.equals(other.index):
+    ref_idx = (
+        validate_date_index(reference.index, ref_name)
+        if isinstance(reference.index, pd.DatetimeIndex)
+        else reference.index
+    )
+    oth_idx = (
+        validate_date_index(other.index, other_name)
+        if isinstance(other.index, pd.DatetimeIndex)
+        else other.index
+    )
+    if not ref_idx.equals(oth_idx):
         raise ValueError(
             f"Parameter '{other_name}' index must match '{ref_name}' index in labels and order."
         )
@@ -188,8 +222,9 @@ def validate_benchmark_series(
     """Validate benchmark return Series aligned to the calendar with values > -1."""
     if not isinstance(series, pd.Series):
         raise TypeError(f"Parameter '{name}' must be a pandas Series, got {type(series).__name__}.")
-    validate_date_index(series.index, name)
-    if not series.index.equals(expected_index):
+    norm_series_idx = validate_date_index(series.index, name)
+    norm_expected_idx = validate_date_index(expected_index, "expected_index")
+    if not norm_series_idx.equals(norm_expected_idx):
         raise ValueError(
             f"Parameter '{name}' index must match 'factor' index in labels and order."
         )
@@ -220,7 +255,8 @@ def validate_decision_dates(
             f"Parameter '{name}' must be a pandas DatetimeIndex, got {type(decision_dates).__name__}."
         )
     normalized = validate_date_index(decision_dates, name)
-    positions = calendar.get_indexer(normalized)
+    norm_cal = validate_date_index(calendar, "calendar")
+    positions = norm_cal.get_indexer(normalized)
     if np.any(positions < 0):
         missing = normalized[positions < 0]
         raise ValueError(
@@ -228,7 +264,6 @@ def validate_decision_dates(
             f"missing dates include {missing[0].date().isoformat()}."
         )
     return normalized, positions
-
 
 
 def validate_real_numeric_dtype(dtype: Any, name: str) -> None:
@@ -256,16 +291,16 @@ def validate_and_sort_time_series(
     if isinstance(obj, pd.DataFrame):
         if not obj.columns.is_unique:
             raise ValueError(f"Parameter '{name}' columns must not contain duplicate labels.")
-        if len(obj) > 0:
-            for col, dtype in zip(obj.columns, obj.dtypes, strict=True):
-                validate_real_numeric_dtype(dtype, f"{name}[{col!r}]")
-    elif len(obj) > 0 or pd.api.types.is_bool_dtype(obj.dtype):
+        for col, dtype in zip(obj.columns, obj.dtypes, strict=True):
+            validate_real_numeric_dtype(dtype, f"{name}[{col!r}]")
+    else:
         validate_real_numeric_dtype(obj.dtype, name)
     if isinstance(idx, pd.DatetimeIndex):
         if idx.tz is not None:
             raise ValueError(f"Parameter '{name}' must have a timezone-naive date index.")
         if idx.isna().any():
             raise ValueError(f"Parameter '{name}' date index must not contain NaT values.")
+        _check_ns_bounds(idx, name)
     if len(idx) > 1 and not idx.is_monotonic_increasing:
         return obj.sort_index()
     return obj
@@ -279,3 +314,29 @@ def validate_sign(value: Any, name: str = "direction") -> Literal[1, -1]:
     if iv not in (1, -1):
         raise ValueError(f"Parameter '{name}' must be 1 or -1, got {value!r}.")
     return iv  # type: ignore[return-value]
+
+
+def validate_and_reindex_eligible(
+    eligible: pd.DataFrame,
+    index: pd.Index,
+    columns: pd.Index,
+    name: str = "eligible",
+) -> np.ndarray:
+    """Validate an eligibility mask has boolean dtype and no NaN, then reindex safely.
+
+    Missing (date, symbol) entries introduced strictly by reindexing onto a superset
+    become ``False``; any ``NaN`` / ``pd.NA`` actually present in ``eligible`` raises
+    ``ValueError`` instead of silently coercing to ``True`` via ``.astype(bool)``.
+    """
+    validate_unique_axes(eligible, name)
+    for col, dtype in zip(eligible.columns, eligible.dtypes, strict=True):
+        if not pd.api.types.is_bool_dtype(dtype):
+            raise TypeError(
+                f"Parameter '{name}' column {col!r} must have boolean dtype, got {dtype}."
+            )
+    if eligible.isna().any().any():
+        raise ValueError(f"Parameter '{name}' must not contain missing values.")
+    reindexed = eligible.reindex(index=index, columns=columns, fill_value=False)
+    if reindexed.isna().any().any():
+        raise ValueError(f"Parameter '{name}' must not contain missing values.")
+    return reindexed.to_numpy(dtype=bool, copy=True)

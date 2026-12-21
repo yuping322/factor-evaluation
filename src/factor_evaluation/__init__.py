@@ -1,4 +1,4 @@
-"""Cross-sectional equity factor evaluation library (v1.0)."""
+"""Cross-sectional equity factor evaluation library (v1.0 / v1.1 hardening)."""
 
 from __future__ import annotations
 
@@ -19,18 +19,19 @@ from factor_evaluation.attribution import (
     factor_crowding_metrics,
     pure_factor_returns,
 )
-from factor_evaluation.governance import (
-    BootstrapStressResult,
-    DeflatedSharpeResult,
-    ParameterPlateauResult,
-    PBOResult,
-    PlaceboTestResult,
-    block_bootstrap_stress,
-    deflated_sharpe_ratio,
-    parameter_plateau_check,
-    placebo_test,
-    probability_of_backtest_overfitting,
-    shrunk_ir_weights,
+from factor_evaluation.governance import shrunk_ir_weights
+from factor_evaluation.hygiene import (
+    LeadLagDiagnosticResult,
+    PitTruncationAuditResult,
+    ReturnPanelAuditResult,
+    ScaleExposureResult,
+    ZeroInflationResult,
+    audit_pit_truncation,
+    audit_return_panel,
+    detect_zero_inflation,
+    diagnose_lead_lag,
+    diagnose_scale_exposure,
+    signal_quality,
 )
 from factor_evaluation.orthogonality import (
     ClusterDeduplicationResult,
@@ -41,19 +42,47 @@ from factor_evaluation.orthogonality import (
     cluster_deduplicate,
     factor_correlation_matrix,
     orthogonalize_factors,
+    tail_crash_correlation,
 )
-from factor_evaluation.performance import summarize_portfolios
-from factor_evaluation.portfolios import factor_portfolios
+from factor_evaluation.overfit import (
+    BootstrapStressResult,
+    DeflatedSharpeResult,
+    ParameterPlateauResult,
+    PBOResult,
+    PlaceboTestResult,
+    ShiftPlaceboResult,
+    adjust_pvalues,
+    block_bootstrap_stress,
+    circular_shift_placebo,
+    cross_section_shift_placebo,
+    deflated_sharpe_ratio,
+    parameter_plateau_check,
+    placebo_test,
+    probability_of_backtest_overfitting,
+)
+from factor_evaluation.performance import (
+    summarize_portfolios,
+    summarize_portfolios_extended,
+)
+from factor_evaluation.portfolios import (
+    build_pool_benchmarks,
+    decompose_active_return,
+    evaluate_rebalance_phases,
+    factor_portfolios,
+    stress_test_portfolios,
+)
 from factor_evaluation.research import (
     AblationResult,
     HalfLifeResult,
+    NeutralizationAuditResult,
+    PurgedSplitResult,
     ablation_compare,
-    adjust_pvalues,
     capacity_stress,
     discrete_half_life,
     evaluate_horizons,
+    neutralization_audit,
     neutralize_cross_section,
-    signal_quality,
+    purged_oos_split,
 )
 from factor_evaluation.results import (
     EvaluationParameters,
@@ -74,17 +103,32 @@ from factor_evaluation.slices import (
     SliceEvaluationResult,
     compare_slices,
     dynamic_effectiveness_gate,
+    dynamic_effectiveness_gate_from_result,
     evaluate_slices,
 )
-from factor_evaluation.statistics import evaluate
+from factor_evaluation.statistics import (
+    LongShortAttributionResult,
+    evaluate,
+    long_short_attribution,
+)
 
 __all__ = [
     "evaluate",
+    "long_short_attribution",
     "evaluate_slices",
     "compare_slices",
     "dynamic_effectiveness_gate",
+    "dynamic_effectiveness_gate_from_result",
+    "signal_quality",
+    "diagnose_lead_lag",
+    "audit_pit_truncation",
+    "audit_return_panel",
+    "detect_zero_inflation",
+    "diagnose_scale_exposure",
     "shrunk_ir_weights",
     "placebo_test",
+    "circular_shift_placebo",
+    "cross_section_shift_placebo",
     "block_bootstrap_stress",
     "parameter_plateau_check",
     "deflated_sharpe_ratio",
@@ -93,30 +137,46 @@ __all__ = [
     "orthogonalize_factors",
     "cluster_deduplicate",
     "cluster_capped_weights",
+    "tail_crash_correlation",
     "pure_factor_returns",
     "factor_crowding_metrics",
     "evaluate_factor_lifecycle",
     "audit_factor_admission",
     "audit_factor_batch",
-    "signal_quality",
     "discrete_half_life",
     "evaluate_horizons",
     "neutralize_cross_section",
+    "neutralization_audit",
+    "purged_oos_split",
     "ablation_compare",
     "adjust_pvalues",
     "capacity_stress",
     "factor_portfolios",
+    "build_pool_benchmarks",
+    "decompose_active_return",
+    "evaluate_rebalance_phases",
+    "stress_test_portfolios",
     "summarize_portfolios",
+    "summarize_portfolios_extended",
     "EvaluationResult",
     "EvaluationParameters",
     "EvaluationSummary",
+    "LongShortAttributionResult",
     "PortfolioResult",
     "PortfolioParameters",
     "SliceEvaluationResult",
     "SliceComparisonResult",
     "HalfLifeResult",
     "AblationResult",
+    "NeutralizationAuditResult",
+    "PurgedSplitResult",
+    "LeadLagDiagnosticResult",
+    "PitTruncationAuditResult",
+    "ReturnPanelAuditResult",
+    "ZeroInflationResult",
+    "ScaleExposureResult",
     "PlaceboTestResult",
+    "ShiftPlaceboResult",
     "BootstrapStressResult",
     "ParameterPlateauResult",
     "DeflatedSharpeResult",

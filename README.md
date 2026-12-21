@@ -106,20 +106,23 @@ print(stats.summary.ic_mean, metrics.loc[5, "total_return"])
 src/factor_evaluation/
     __init__.py          公开导出
     results.py           冻结参数、结果和表字段约定
-    _validate.py         输入校验与错误定位
-    _groups.py           唯一的分组实现，预测与收益共用
-    statistics.py        evaluate、样本统计及 IC
+    _math.py             零 SciPy 正态/Student-t/不完全 Beta 精确计算
+    _validate.py         输入校验与错误定位（含 ns 时间戳越界与 eligible NaN 拦截）
+    _groups.py           唯一的分组与 Spearman/常量判别实现
+    statistics.py        evaluate、long_short_attribution、样本统计及 IC
     _inference.py        样本门槛、缺口、显著性
-    portfolios.py        factor_portfolios、日历与调仓
+    hygiene.py           数据体检：覆盖/自相关/前瞻泄漏/PIT 截断/零膨胀/市值暴露
+    portfolios.py        factor_portfolios（含可选真实约束）、基准归因、相位与成本压力测试
     _settlement.py       市值漂移、费用求解与资产守恒
-    performance.py       summarize_portfolios
-    research.py          半衰期、中性化、消融对比、多重检验与容量压力
-    slices.py            条件切片评估、配对/Welch 差值检验与因果门控
-    screening.py         9 年 PIT 反过拟合因子初筛与聚类去重
-    governance.py        因果收缩 IR 权重、安慰剂、块自助法、DSR 与 CSCV PBO
-    orthogonality.py     向量化截面相关矩阵、对称/序贯正交与簇权重硬上限
+    performance.py       summarize_portfolios 与 summarize_portfolios_extended（反鬼影/Lo SE）
+    research.py          半衰期、中性化及审计、purged_oos_split、消融对比与容量压力
+    slices.py            条件切片评估、配对/Welch(Student-t) 差值检验与因果门控
+    overfit.py           安慰剂（含双零 RNG 移位）、块自助法、DSR、CSCV PBO 与 FDR
+    governance.py        兼容门面（shrunk_ir_weights 已标 deprecated，迁至 alpha-governor）
+    orthogonality.py     截面/IC 序列去重、对称/序贯正交、尾部相关（cluster_capped_weights 已标 deprecated）
     attribution.py       Fama-MacBeth WLS 纯 Alpha 归因与因果拥挤度监控
-    admission.py         六项硬准入漏斗、批量去重与滚动样本外生命周期状态机
+    screening.py         发现集锁定反过拟合因子初筛与聚类去重
+    admission.py         六项硬准入漏斗、批量去重与因果结算生命周期状态机
     py.typed
 tests/
     unit/                公式、边界和字段
