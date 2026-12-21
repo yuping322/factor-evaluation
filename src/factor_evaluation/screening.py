@@ -454,7 +454,7 @@ def cluster_and_deduplicate(
     size_counts = pd.Series(cluster_id_map).value_counts().to_dict()
 
     df["cluster_id"] = df["factor"].map(cluster_id_map).fillna(-1).astype(int)
-    df["is_cluster_rep"] = df["factor"].map(is_rep_map).fillna(False).astype(bool)
+    df["is_cluster_rep"] = df["factor"].map(lambda f: bool(is_rep_map.get(f, False))).astype(bool)
     df["cluster_rep"] = df["factor"].map(rep_name_map).fillna("")
     df["corr_to_rep"] = df["factor"].map(corr_to_rep_map).astype(float)
     df["cluster_size"] = df["cluster_id"].map(size_counts).fillna(0).astype(int)

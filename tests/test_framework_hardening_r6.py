@@ -206,3 +206,48 @@ def test_unified_real_numeric_dtype_contract_rejects_booleans() -> None:
         fe.parameter_plateau_check([True, False], [0.1, 0.2])  # type: ignore[list-item]
     with pytest.raises(TypeError, match="real number"):
         fe.cluster_capped_weights({"a": True, "b": 1.0}, {"a": "c1", "b": "c2"}, max_cluster_weight=0.6)  # type: ignore[dict-item]
+
+
+def test_evaluate_constant_broadcast_large_cross_section_no_fpe() -> None:
+    """Real Full-A regression: 5,237-stock constant broadcast factor (1-ULP std ~ 1.77e-15)."""
+    dates = pd.date_range("2026-01-05", periods=40, freq="B")
+    cols = [f"S{i:04d}" for i in range(5237)]
+    const_val = 15.658536585365853
+    factor = pd.DataFrame(const_val, index=dates, columns=cols, dtype="float64")
+    rng = np.random.default_rng(42)
+    fwd = pd.DataFrame(rng.normal(0.0, 0.02, size=(40, 5237)), index=dates, columns=cols)
+    elig = pd.DataFrame(True, index=dates, columns=cols)
+
+    res = fe.evaluate(
+        factor,
+        forward_returns=fwd,
+        eligible=elig,
+        entry_shift=1,
+        horizon=5,
+        method="rank",
+        min_observations=30,
+        min_dates=5,
+        groups=5,
+        nw_lags=4,
+    )
+    assert res.daily["ic"].isna().all()
+    assert (res.daily["ic_reason"].dropna() == "CONSTANT_INPUT").all()
+
+
+def test_cluster_and_deduplicate_partial_ic_matrix_no_future_warning() -> None:
+    """Real Full-A regression: factors absent from ic_matrix must not trigger pandas fillna FutureWarning."""
+    dates = pd.date_range("2020-01-02", periods=260, freq="B")
+    rng = np.random.default_rng(7)
+    ic_a = pd.Series(rng.normal(0.03, 0.05, size=len(dates)), index=dates)
+    ic_b = pd.Series(rng.normal(0.02, 0.05, size=len(dates)), index=dates)
+    cfg = fe.ScreeningConfig(min_obs=100, min_years=1)
+    recs = [
+        fe.evaluate_factor_robustness(ic_a, factor_name="f_a", coverage=0.95, config=cfg),
+        fe.evaluate_factor_robustness(ic_b, factor_name="f_b", coverage=0.95, config=cfg),
+        fe.evaluate_factor_robustness(pd.Series(dtype=float), factor_name="f_empty", coverage=0.0, config=cfg),
+    ]
+    screened = fe.apply_screening_gates(recs, config=cfg)
+    ic_mat = pd.DataFrame({"f_a": ic_a, "f_b": ic_b})
+    dedup = fe.cluster_and_deduplicate(ic_mat, screened, corr_threshold=0.7, min_periods=50)
+    assert dedup["is_cluster_rep"].dtype == bool
+    assert not bool(dedup.loc[dedup["factor"] == "f_empty", "is_cluster_rep"].iloc[0])

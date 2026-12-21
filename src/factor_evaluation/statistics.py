@@ -238,7 +238,14 @@ def evaluate(
                 f"Non-finite paired std during IC check on {dates[bad_pos].date().isoformat()}."
             )
 
-        const_p = (std_f < STD_TOL) | (std_r < STD_TOL)
+        with np.errstate(invalid="ignore"):
+            f_min = np.where(pm_sub, fp_sub, np.inf).min(axis=1)
+            f_max = np.where(pm_sub, fp_sub, -np.inf).max(axis=1)
+            r_min = np.where(pm_sub, rp_sub, np.inf).min(axis=1)
+            r_max = np.where(pm_sub, rp_sub, -np.inf).max(axis=1)
+        f_tol = STD_TOL * np.maximum(1.0, np.abs(mf))
+        r_tol = STD_TOL * np.maximum(1.0, np.abs(mr))
+        const_p = (std_f <= f_tol) | (std_r <= r_tol) | (f_min == f_max) | (r_min == r_max)
         for loc in np.flatnonzero(const_p):
             ic_reasons[int(cand_idx[int(loc)])] = "CONSTANT_INPUT"
 
