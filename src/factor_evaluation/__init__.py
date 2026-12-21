@@ -13,6 +13,7 @@ from factor_evaluation.admission import (
     audit_factor_admission,
     audit_factor_batch,
     evaluate_factor_lifecycle,
+    export_admitted_factors_manifest,
 )
 from factor_evaluation.attribution import (
     FactorCrowdingResult,
@@ -145,6 +146,7 @@ __all__ = [
     "evaluate_factor_lifecycle",
     "audit_factor_admission",
     "audit_factor_batch",
+    "export_admitted_factors_manifest",
     "discrete_half_life",
     "evaluate_horizons",
     "neutralize_cross_section",
