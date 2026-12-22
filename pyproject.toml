@@ -17,6 +17,9 @@ dependencies = [
   "quant-core>=1.0.1,<1.1",
 ]
 
+[project.scripts]
+factor-eval = "factor_evaluation.cli:main"
+
 [project.optional-dependencies]
 dev = [
   "build>=1.2",

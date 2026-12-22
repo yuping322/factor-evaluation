@@ -12,6 +12,8 @@ from factor_evaluation.admission import (
     LifecycleStatusResult,
     audit_factor_admission,
     audit_factor_batch,
+    audit_factor_stream,
+    compute_manifest_sha256,
     evaluate_factor_lifecycle,
     export_admitted_factors_manifest,
 )
@@ -147,6 +149,8 @@ __all__ = [
     "evaluate_factor_lifecycle",
     "audit_factor_admission",
     "audit_factor_batch",
+    "audit_factor_stream",
+    "compute_manifest_sha256",
     "export_admitted_factors_manifest",
     "discrete_half_life",
     "evaluate_horizons",

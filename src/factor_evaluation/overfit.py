@@ -743,17 +743,33 @@ def adjust_pvalues(
     p_values: dict[str, float | None],
     *,
     method: Literal["BH", "BY"] = "BY",
+    total_trials: int | None = None,
 ) -> pd.DataFrame:
-    """Adjust a full hypothesis family with BH or BY (Section 3.5)."""
+    """Adjust a full hypothesis family with BH or BY (Section 3.5).
+
+    Parameters
+    ----------
+    total_trials : int | None, default None
+        Optional global number of hypotheses tested across batches/sweeps
+        (must be ``>= len(p_values)`` when provided). Prevents cross-batch FDR
+        p-hacking by using ``M = total_trials`` as the multiple-testing
+        denominator (and harmonic sum ``c(M)`` for BY).
+    """
     if method not in ("BH", "BY"):
         raise ValueError(f"Parameter 'method' must be 'BH' or 'BY', got {method!r}.")
     if not p_values:
+        if total_trials is not None:
+            validate_int(total_trials, "total_trials", min_value=1)
         return pd.DataFrame(
             columns=["hypothesis_id", "raw_p", "adjusted_p", "method", "n_tests", "is_placeholder"]
         )
 
     ids = list(p_values.keys())
     m = len(ids)
+    if total_trials is not None:
+        m_eff = validate_int(total_trials, "total_trials", min_value=m)
+    else:
+        m_eff = m
     raw_list: list[float] = []
     placeholders: list[bool] = []
     for k in ids:
@@ -778,8 +794,11 @@ def adjust_pvalues(
     order = np.argsort(raw_arr, kind="mergesort")
     sorted_p = raw_arr[order]
     ranks = np.arange(1, m + 1, dtype=np.float64)
-    scale = float(np.sum(1.0 / ranks)) if method == "BY" else 1.0
-    adj_sorted = np.minimum.accumulate((m * scale * sorted_p / ranks)[::-1])[::-1]
+    if method == "BY":
+        scale = float(np.sum(1.0 / np.arange(1, m_eff + 1, dtype=np.float64)))
+    else:
+        scale = 1.0
+    adj_sorted = np.minimum.accumulate((float(m_eff) * scale * sorted_p / ranks)[::-1])[::-1]
     adj_sorted = np.clip(adj_sorted, 0.0, 1.0)
 
     adj_arr = np.empty(m, dtype=np.float64)
@@ -793,7 +812,7 @@ def adjust_pvalues(
             ],
             "adjusted_p": adj_arr,
             "method": method,
-            "n_tests": m,
+            "n_tests": m_eff,
             "is_placeholder": placeholders,
         }
     )
