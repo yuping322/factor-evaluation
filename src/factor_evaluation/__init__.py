@@ -17,6 +17,11 @@ from factor_evaluation.admission import (
     evaluate_factor_lifecycle,
     export_admitted_factors_manifest,
 )
+from factor_evaluation.conditional import (
+    ConditionalRegimeConfig,
+    ConditionalRegimeResult,
+    evaluate_conditional_regime,
+)
 from factor_evaluation.attribution import (
     FactorCrowdingResult,
     PureFactorReturnResult,
@@ -152,6 +157,9 @@ __all__ = [
     "audit_factor_stream",
     "compute_manifest_sha256",
     "export_admitted_factors_manifest",
+    "ConditionalRegimeConfig",
+    "ConditionalRegimeResult",
+    "evaluate_conditional_regime",
     "discrete_half_life",
     "evaluate_horizons",
     "neutralize_cross_section",

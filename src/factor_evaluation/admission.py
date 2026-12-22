@@ -44,7 +44,12 @@ from factor_evaluation.statistics import _vectorized_masked_corr
 
 FactorLifecycleState = Literal["ACTIVE", "WATCHLIST", "DORMANT", "RETIRED"]
 FactorRouteDecision = Literal[
-    "MAIN_POOL", "GATE_ONLY", "ENTRY_OVERLAY", "REGIME_SCOPED", "REJECT"
+    "MAIN_POOL",
+    "GATE_ONLY",
+    "ENTRY_OVERLAY",
+    "REGIME_SCOPED",
+    "CONDITIONAL_REGIME",
+    "REJECT",
 ]
 
 
@@ -115,6 +120,11 @@ class FactorAdmissionResult:
     ic_retention_ratio: float = float("nan")
     non_overlapping_n: int = 0
     valid_regime: str = ""
+    target_regimes: tuple[str, ...] = ()
+    regime_affinity: int = 0
+    conditional_icir_by_regime: dict[str, float] | None = None
+    off_regime_floor_ic: float = float("nan")
+    conditional_audit_meta: dict[str, Any] | None = None
     eval_window_days: int = 0
 
     def to_dict(self) -> dict[str, Any]:
@@ -142,6 +152,19 @@ class FactorAdmissionResult:
             "neutralized_icir": _json_float(self.neutralized_icir),
             "ic_retention_ratio": _json_float(self.ic_retention_ratio),
             "valid_regime": self.valid_regime,
+            "target_regimes": list(self.target_regimes),
+            "regime_affinity": int(self.regime_affinity),
+            "conditional_icir_by_regime": (
+                {k: _json_float(v) for k, v in self.conditional_icir_by_regime.items()}
+                if self.conditional_icir_by_regime is not None
+                else None
+            ),
+            "off_regime_floor_ic": _json_float(self.off_regime_floor_ic),
+            "conditional_audit_meta": (
+                dict(self.conditional_audit_meta)
+                if self.conditional_audit_meta is not None
+                else None
+            ),
             "eval_window_days": int(self.eval_window_days),
             "gates": [g.to_dict() for g in self.gates],
         }
@@ -2297,6 +2320,17 @@ def export_admitted_factors_manifest(
             if res.eval_window_days > 0:
                 entry["eval_window_days"] = int(res.eval_window_days)
 
+        if res.route == "CONDITIONAL_REGIME" or res.target_regimes:
+            entry["target_regimes"] = list(res.target_regimes)
+            entry["regime_affinity"] = int(res.regime_affinity)
+            if res.conditional_icir_by_regime is not None:
+                entry["conditional_icir_by_regime"] = {
+                    str(k): _json_float(v) for k, v in res.conditional_icir_by_regime.items()
+                }
+            if math.isfinite(res.off_regime_floor_ic):
+                entry["off_regime_floor_ic"] = _json_float(res.off_regime_floor_ic)
+            if res.conditional_audit_meta is not None:
+                entry["conditional_audit_meta"] = dict(res.conditional_audit_meta)
         factors_map[str(name)] = entry
 
     manifest: dict[str, Any] = {
