@@ -71,6 +71,7 @@ from factor_evaluation.portfolios import (
     decompose_active_return,
     evaluate_rebalance_phases,
     factor_portfolios,
+    staggered_factor_portfolios,
     stress_test_portfolios,
 )
 from factor_evaluation.research import (
@@ -156,6 +157,7 @@ __all__ = [
     "adjust_pvalues",
     "capacity_stress",
     "factor_portfolios",
+    "staggered_factor_portfolios",
     "build_pool_benchmarks",
     "decompose_active_return",
     "evaluate_rebalance_phases",

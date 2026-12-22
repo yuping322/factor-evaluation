@@ -1056,3 +1056,142 @@ def stress_test_portfolios(
         ],
     )
 
+
+
+def staggered_factor_portfolios(
+    factor: pd.DataFrame,
+    *,
+    asset_returns: pd.DataFrame,
+    eligible: pd.DataFrame,
+    rebalance_every: int,
+    n_tranches: int = 4,
+    entry_shift: int = 1,
+    groups: int = 5,
+    min_members: int = 2,
+    direction: Literal["high", "low"] = "high",
+    benchmark_returns: pd.Series,
+    buy_cost_bps: float = 0.0,
+    sell_cost_bps: float = 0.0,
+    weighting: Literal["equal", "cap", "sqrt_cap"] = "equal",
+    market_cap: pd.DataFrame | None = None,
+    max_weight: float | None = None,
+    industry: pd.DataFrame | None = None,
+    max_industry_weight: float | None = None,
+    buy_blocked: pd.DataFrame | None = None,
+    sell_blocked: pd.DataFrame | None = None,
+    rank_buffer: int = 0,
+) -> PortfolioResult:
+    """Average ``n_tranches`` evenly phase-shifted quantile portfolios to eliminate single-day phase luck.
+
+    Each tranche ``k`` uses decision dates offset by ``round(k * rebalance_every / n_tranches)``.
+    Daily net/gross returns, turnovers, and costs are equal-weighted across active tranches so
+    the composite portfolio mirrors live staggered-tranche execution.
+    """
+    rebalance_every = validate_int(rebalance_every, "rebalance_every", min_value=1)
+    n_tranches = validate_int(n_tranches, "n_tranches", min_value=1)
+    valid_dates = asset_returns.index
+    eff_tranches = min(n_tranches, rebalance_every)
+    offsets = sorted({int(round(k * rebalance_every / eff_tranches)) % rebalance_every for k in range(eff_tranches)})
+
+    tranche_results: list[PortfolioResult] = []
+    for off in offsets:
+        d_dates = pd.DatetimeIndex(valid_dates[off::rebalance_every])
+        if len(d_dates) < 2:
+            continue
+        pf_k = factor_portfolios(
+            factor,
+            asset_returns=asset_returns,
+            eligible=eligible,
+            decision_dates=d_dates,
+            entry_shift=entry_shift,
+            groups=groups,
+            min_members=min_members,
+            direction=direction,
+            benchmark_returns=benchmark_returns,
+            buy_cost_bps=buy_cost_bps,
+            sell_cost_bps=sell_cost_bps,
+            weighting=weighting,
+            market_cap=market_cap,
+            max_weight=max_weight,
+            industry=industry,
+            max_industry_weight=max_industry_weight,
+            buy_blocked=buy_blocked,
+            sell_blocked=sell_blocked,
+            rank_buffer=rank_buffer,
+        )
+        tranche_results.append(pf_k)
+
+    if not tranche_results:
+        d_dates = pd.DatetimeIndex(valid_dates[::rebalance_every])
+        return factor_portfolios(
+            factor,
+            asset_returns=asset_returns,
+            eligible=eligible,
+            decision_dates=d_dates,
+            entry_shift=entry_shift,
+            groups=groups,
+            min_members=min_members,
+            direction=direction,
+            benchmark_returns=benchmark_returns,
+            buy_cost_bps=buy_cost_bps,
+            sell_cost_bps=sell_cost_bps,
+            weighting=weighting,
+            market_cap=market_cap,
+            max_weight=max_weight,
+            industry=industry,
+            max_industry_weight=max_industry_weight,
+            buy_blocked=buy_blocked,
+            sell_blocked=sell_blocked,
+            rank_buffer=rank_buffer,
+        )
+
+    if len(tranche_results) == 1:
+        return tranche_results[0]
+
+    base = tranche_results[0]
+    num_group_cols = [c for c in GROUPS_COLUMNS if c != "reason"]
+    all_groups = pd.concat([r.groups[num_group_cols] for r in tranche_results], axis=0)
+    avg_groups = all_groups.groupby(level=["date", "group"], sort=True).mean()
+    avg_groups["gross_nav"] = (
+        (1.0 + avg_groups["gross_return"].fillna(0.0)).groupby(level="group").cumprod()
+    )
+    avg_groups["net_nav"] = (
+        (1.0 + avg_groups["net_return"].fillna(0.0)).groupby(level="group").cumprod()
+    )
+    avg_groups["reason"] = pd.Series("", index=avg_groups.index, dtype="string")
+    avg_groups = avg_groups.reindex(columns=list(GROUPS_COLUMNS))
+
+    all_rel = pd.concat([r.relative[["benchmark_return"]] for r in tranche_results], axis=0)
+    bench_ret = all_rel.groupby(level=0, sort=True)["benchmark_return"].mean()
+    path_dates = bench_ret.index
+    net_unstacked = avg_groups["net_return"].unstack("group").reindex(path_dates)
+    top_g = int(groups)
+    bot_g = 1
+    high_net = net_unstacked[top_g] if top_g in net_unstacked.columns else pd.Series(np.nan, index=path_dates)
+    low_net = net_unstacked[bot_g] if bot_g in net_unstacked.columns else pd.Series(np.nan, index=path_dates)
+    high_active = high_net - bench_ret
+    low_active = low_net - bench_ret
+    sel_active = high_active if direction == "high" else low_active
+    rel_df = pd.DataFrame(
+        {
+            "benchmark_return": bench_ret,
+            "benchmark_nav": (1.0 + bench_ret.fillna(0.0)).cumprod(),
+            "high_active": high_active,
+            "low_active": low_active,
+            "selected_active": sel_active,
+            "selected_relative_nav": (1.0 + sel_active.fillna(0.0)).cumprod(),
+            "high_minus_low": high_net - low_net,
+            "reason": pd.Series("", index=path_dates, dtype="string"),
+        },
+        index=path_dates,
+        columns=list(RELATIVE_COLUMNS),
+    )
+
+    return PortfolioResult(
+        parameters=base.parameters,
+        schedule=base.schedule,
+        groups=avg_groups,
+        rebalances=base.rebalances,
+        relative=rel_df,
+        issues=base.issues,
+    )
