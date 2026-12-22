@@ -415,3 +415,61 @@ def test_gate6_inverted_u_guard() -> None:
     assert res_guarded.group_cagrs[4] < res_guarded.group_cagrs[3] - 0.005
     g6 = next(g for g in res_guarded.gates if g.name == "gate6_long_only_tradability")
     assert g6.passed is False
+
+
+def test_build_mtm_returns_carry_post_delist_nan_preserves_terminal_zero() -> None:
+    """carry_post_delist_nan=True carries 0% MTM after delisting NaNs while preserving -1.0 on <=0."""
+    dates = pd.bdate_range("2024-01-02", periods=6)
+    close = pd.DataFrame(
+        {
+            "delist_nan": [10.0, 11.0, 12.0, np.nan, np.nan, np.nan],
+            "delist_zero": [10.0, 11.0, 0.0, 0.0, np.nan, np.nan],
+            "never_listed": [np.nan] * 6,
+        },
+        index=dates,
+    )
+    r = _build_mtm_returns(close, carry_post_delist_nan=True)
+    # Post-delisting NaN rows carry 0.0 MTM return
+    assert np.allclose(r["delist_nan"].iloc[3:].to_numpy(), 0.0)
+    # First <= 0 still records exact -1.0 wipeout, subsequent rows carry 0.0
+    assert math.isclose(float(r["delist_zero"].iloc[2]), -1.0)
+    assert np.allclose(r["delist_zero"].iloc[3:].to_numpy(), 0.0)
+    # Never-listed column remains all-NaN
+    assert r["never_listed"].isna().all()
+
+
+def test_gate6_mid_holding_delisting_does_not_abort_nav() -> None:
+    """Mid-rebalance-window delistings must not abort Gate 6 NAV with MISSING_HELD_RETURN."""
+    factor, close, eligible = _make_synthetic_panel(n_days=340, n_assets=40, seed=202)
+    # Permanently delist 4 assets mid-window (prices become NaN after day 110)
+    for col in close.columns[:4]:
+        close.loc[close.index[110:], col] = np.nan
+        eligible.loc[eligible.index[110:], col] = False
+
+    res = audit_factor_admission(
+        "test_delist",
+        factor,
+        close,
+        eligible=eligible,
+        primary_horizon=20,
+        horizons=(5, 20),
+        entry_shift=1,
+        min_cross_section=20,
+    )
+    assert math.isfinite(res.top_active_excess)
+    assert math.isfinite(res.long_short_spread)
+    assert math.isfinite(res.quantile_monotonicity)
+
+    # Also verify audit_factor_batch precomputed MTM path
+    bres = audit_factor_batch(
+        {"test_delist": factor},
+        close,
+        eligible=eligible,
+        primary_horizon=20,
+        entry_shift=1,
+        min_cross_section=20,
+    )
+    b_item = bres.results["test_delist"]
+    assert math.isfinite(b_item.top_active_excess)
+    assert math.isfinite(b_item.long_short_spread)
+    assert math.isfinite(b_item.quantile_monotonicity)

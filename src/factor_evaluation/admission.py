@@ -528,12 +528,20 @@ def _compute_robust_half_life(
     return 0.0
 
 
-def _build_mtm_returns(close: pd.DataFrame) -> pd.DataFrame:
-    """Vectorized daily MTM returns that ffill ONLY internal suspensions, never persistent zeros.
+def _build_mtm_returns(
+    close: pd.DataFrame,
+    *,
+    carry_post_delist_nan: bool = False,
+) -> pd.DataFrame:
+    """Vectorized daily MTM returns that ffill internal suspensions and never mask persistent zeros.
 
     If a stock's price drops to ``<= 0`` permanently (no later strictly positive quote),
-    the transition day records ``-1.0`` and subsequent zero/NaN rows remain ``NaN`` rather
-    than being silently turned into ``0%`` returns via blind ``where(close > 0).ffill()``.
+    the transition day records ``-1.0``. By default (``carry_post_delist_nan=False``),
+    rows after the last strictly positive quote remain ``NaN`` (except the single ``-1.0``
+    transition day). When ``carry_post_delist_nan=True`` (used by Gate 6 long-only portfolio
+    simulation), non-terminal post-delisting rows carry ``0.0`` MTM return until the next
+    rebalance exits the position via ``eligible=False``, preventing a single mid-window
+    delisting/merger from aborting a multi-year NAV path with ``MISSING_HELD_RETURN``.
     """
     arr = close.to_numpy(dtype=np.float64, copy=False)
     n_rows, n_cols = arr.shape
@@ -577,6 +585,11 @@ def _build_mtm_returns(close: pd.DataFrame) -> pd.DataFrame:
     m_term_cand = (~pos) & has_prev & (row_idx >= last_pos) & np.isfinite(arr) & (arr <= 0.0)
     m_first_term = m_term_cand & (np.cumsum(m_term_cand, axis=0) == 1)
     ret[m_first_term] = -1.0
+
+    # 4. Optional post-delisting MTM carry for held positions until next rebalance exits
+    if carry_post_delist_nan:
+        m_post_delist = (~pos) & has_prev & (row_idx > last_pos) & (~m_first_term)
+        ret[m_post_delist] = 0.0
 
     return pd.DataFrame(ret, index=close.index, columns=close.columns)
 
@@ -685,7 +698,7 @@ def _evaluate_long_only_gate(
             index=price_panel.index, columns=price_panel.columns
         )
     else:
-        asset_returns = _build_mtm_returns(price_panel)
+        asset_returns = _build_mtm_returns(price_panel, carry_post_delist_nan=True)
     valid_dates = asset_returns.index[1:]
     if len(valid_dates) < max(20, primary_horizon + entry_shift + 2):
         nan = float("nan")
@@ -1695,7 +1708,7 @@ def audit_factor_batch(
     px_for_prescore = exec_px_opt if isinstance(exec_px_opt, pd.DataFrame) else close
     precomputed_mtm = audit_kwargs.pop("precomputed_asset_returns", None)
     if precomputed_mtm is None:
-        precomputed_mtm = _build_mtm_returns(px_for_prescore)
+        precomputed_mtm = _build_mtm_returns(px_for_prescore, carry_post_delist_nan=True)
 
     close_pos = px_for_prescore.where(px_for_prescore > 0.0)
     c_entry = close_pos.shift(-entry_shift) if entry_shift > 0 else close_pos
@@ -2021,7 +2034,7 @@ def audit_factor_stream(
     px_for_mtm = exec_px_opt if isinstance(exec_px_opt, pd.DataFrame) else close
     precomputed_mtm = audit_kwargs.pop("precomputed_asset_returns", None)
     if precomputed_mtm is None:
-        precomputed_mtm = _build_mtm_returns(px_for_mtm)
+        precomputed_mtm = _build_mtm_returns(px_for_mtm, carry_post_delist_nan=True)
 
     ckpt_file = Path(checkpoint_path) if checkpoint_path is not None else None
     cached_results: dict[str, FactorAdmissionResult] = {}
