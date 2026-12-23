@@ -20,13 +20,21 @@ from typing import Any
 import pandas as pd
 
 from factor_evaluation.admission import (
+    ADMITTED_ROUTES as ALLOWED_MANIFEST_ROUTES,
+)
+from factor_evaluation.admission import (
+    ALLOWED_MANIFEST_SCHEMAS,
     audit_factor_stream,
-    compute_manifest_sha256,
     export_admitted_factors_manifest,
+    validate_factor_manifest,
 )
 
-ALLOWED_MANIFEST_SCHEMAS = ("factor_manifest/1.0",)
-ALLOWED_MANIFEST_ROUTES = ("MAIN_POOL", "GATE_ONLY", "ENTRY_OVERLAY", "REGIME_SCOPED")
+__all__ = [
+    "ALLOWED_MANIFEST_ROUTES",
+    "ALLOWED_MANIFEST_SCHEMAS",
+    "main",
+    "verify_manifest_dict",
+]
 
 
 def _load_wide_frame(path: Path) -> pd.DataFrame:
@@ -43,45 +51,8 @@ def _load_wide_frame(path: Path) -> pd.DataFrame:
 
 
 def verify_manifest_dict(raw: dict[str, Any]) -> list[str]:
-    """Fail-closed validation of a ``factor_manifest/1.0`` dict. Returns list of errors."""
-    errors: list[str] = []
-    if not isinstance(raw, dict):
-        return ["Manifest root must be a JSON object"]
-    sv = raw.get("schema_version")
-    if sv not in ALLOWED_MANIFEST_SCHEMAS:
-        errors.append(f"Unsupported schema_version={sv!r}; expected {ALLOWED_MANIFEST_SCHEMAS}")
-
-    digest = raw.get("manifest_sha256")
-    if digest is not None:
-        expected = compute_manifest_sha256(raw)
-        if not isinstance(digest, str) or digest != expected:
-            errors.append(
-                f"manifest_sha256 tamper mismatch: got {digest!r}, expected {expected!r}"
-            )
-
-    factors = raw.get("factors")
-    if not isinstance(factors, dict):
-        errors.append("Missing or non-object 'factors' mapping")
-        return errors
-
-    for fname, entry in factors.items():
-        if not isinstance(entry, dict):
-            errors.append(f"factors[{fname!r}] must be an object")
-            continue
-        route = entry.get("route")
-        if route not in ALLOWED_MANIFEST_ROUTES:
-            errors.append(
-                f"factors[{fname!r}] invalid route={route!r}; expected {ALLOWED_MANIFEST_ROUTES}"
-            )
-        direction = entry.get("direction")
-        if isinstance(direction, bool) or direction not in (-1, 1):
-            errors.append(
-                f"factors[{fname!r}] invalid direction={direction!r}; expected 1 or -1"
-            )
-        bh = entry.get("best_horizon")
-        if isinstance(bh, bool) or not isinstance(bh, int) or bh < 1:
-            errors.append(f"factors[{fname!r}] invalid best_horizon={bh!r}; expected int >= 1")
-    return errors
+    """Fail-closed validation of a ``factor_manifest/1.0`` dict (delegates to SSOT validator)."""
+    return validate_factor_manifest(raw)
 
 
 def _cmd_verify_manifest(args: argparse.Namespace) -> int:
@@ -89,8 +60,11 @@ def _cmd_verify_manifest(args: argparse.Namespace) -> int:
     if not path.exists():
         print(f"ERROR: manifest not found: {path}", file=sys.stderr)
         return 2
+    def _reject_json_const(token: str) -> Any:
+        raise ValueError(f"Non-standard JSON constant not allowed: {token}")
+
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
+        raw = json.loads(path.read_text(encoding="utf-8"), parse_constant=_reject_json_const)
     except Exception as exc:
         print(f"ERROR: invalid JSON in {path}: {exc}", file=sys.stderr)
         return 2
@@ -123,9 +97,37 @@ def _cmd_audit(args: argparse.Namespace) -> int:
         print(f"ERROR: no .parquet/.csv factor files found in {factors_dir}", file=sys.stderr)
         return 2
 
-    name_to_path = {p.stem: p for p in factor_files}
+    name_to_path: dict[str, Path] = {}
+    for p in factor_files:
+        if p.stem in name_to_path:
+            print(
+                f"ERROR: duplicate factor stem {p.stem!r}: {name_to_path[p.stem].name} vs {p.name}",
+                file=sys.stderr,
+            )
+            return 2
+        name_to_path[p.stem] = p
     close_df = _load_wide_frame(Path(args.close))
-    eligible_df = _load_wide_frame(Path(args.eligible)).astype(bool)
+    raw_eligible = _load_wide_frame(Path(args.eligible))
+    if raw_eligible.isna().any().any():
+        print(
+            f"ERROR: eligible panel {args.eligible} contains NaN/missing values (refusing silent True coercion)",
+            file=sys.stderr,
+        )
+        return 2
+    for col, dtype in zip(raw_eligible.columns, raw_eligible.dtypes, strict=True):
+        if pd.api.types.is_bool_dtype(dtype):
+            continue
+        if pd.api.types.is_numeric_dtype(dtype):
+            vals = raw_eligible[col].to_numpy()
+            if ((vals == 0) | (vals == 1)).all():
+                continue
+        print(
+            f"ERROR: eligible panel {args.eligible} column {col!r} has non-boolean dtype/values ({dtype}); "
+            "refusing unsafe .astype(bool) coercion",
+            file=sys.stderr,
+        )
+        return 2
+    eligible_df = raw_eligible.astype(bool)
 
     batch = audit_factor_stream(
         factor_names=list(name_to_path.keys()),
@@ -162,6 +164,7 @@ def _cmd_audit(args: argparse.Namespace) -> int:
         f"Audited {len(name_to_path)} factors: "
         f"MAIN_POOL={len(batch.main_pool)}, GATE_ONLY={len(batch.gate_only)}, "
         f"ENTRY_OVERLAY={len(batch.entry_overlay)}, REGIME_SCOPED={len(batch.regime_scoped)}, "
+        f"CONDITIONAL_REGIME={len(batch.conditional_regime)}, "
         f"REJECT={len(batch.rejected)}"
     )
     return 0

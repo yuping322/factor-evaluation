@@ -15,13 +15,13 @@ from factor_evaluation._inference import _has_internal_gap, _newey_west_variance
 from factor_evaluation._validate import (
     validate_aligned_axes,
     validate_and_reindex_eligible,
+    validate_and_sort_time_series,
     validate_eligible_frame,
     validate_float,
     validate_int,
     validate_method,
     validate_numeric_frame,
     validate_sign,
-    validate_unique_axes,
     validate_wide_frame_axes,
 )
 from factor_evaluation.hygiene import signal_quality  # noqa: F401 (re-export)
@@ -112,9 +112,15 @@ def discrete_half_life(
     if not delayed_ic_by_lag:
         return HalfLifeResult(None, direction, math.nan, math.nan, "SEQUENCE_GAP")
 
-    for k in delayed_ic_by_lag:
+    for k, v in delayed_ic_by_lag.items():
         if isinstance(k, (bool, np.bool_)) or not isinstance(k, (int, np.integer)):
             raise TypeError(f"Lag keys must be integers, got {type(k).__name__}.")
+        if isinstance(v, (bool, np.bool_)) or not isinstance(
+            v, (int, float, np.integer, np.floating)
+        ):
+            raise TypeError(
+                f"IC value for lag {k} must be a real number, got {type(v).__name__}."
+            )
     lags = sorted(int(k) for k in delayed_ic_by_lag.keys())
     has_gap = lags != list(range(1, lags[-1] + 1))
     if lags[0] != 1 or (has_gap and not allow_interpolation):
@@ -405,12 +411,14 @@ def neutralization_audit(
     """Audit whether a neutralized factor truly removed residual exposure correlation."""
     v_max = validate_float(max_residual_corr, "max_residual_corr", min_value=0.0, max_inclusive=1.0)
     v_min_cs = validate_int(min_cross_section, "min_cross_section", min_value=2)
-    validate_unique_axes(raw_factor, "raw_factor")
-    validate_unique_axes(neutralized_factor, "neutralized_factor")
+    raw_factor = validate_and_sort_time_series(raw_factor, "raw_factor")
+    neutralized_factor = validate_and_sort_time_series(neutralized_factor, "neutralized_factor")
     if not exposures:
         raise ValueError("Parameter 'exposures' must be a non-empty mapping.")
-    for k, df in exposures.items():
-        validate_unique_axes(df, f"exposures[{k!r}]")
+    exposures = {
+        k: validate_and_sort_time_series(df, f"exposures[{k!r}]")
+        for k, df in exposures.items()
+    }
 
     common_dates = raw_factor.index.intersection(neutralized_factor.index)
     common_assets = raw_factor.columns.intersection(neutralized_factor.columns)
@@ -716,12 +724,15 @@ def capacity_stress(
     - Rejects non-finite (``+inf`` / ``-inf``) ADV values.
     - Reports ``n_nan_trade_values`` instead of silently dropping NaN ``trade_value`` rows.
     """
-    v_cap = validate_float(capital, "capital", min_value=0.0)
-    v_lim = validate_float(participation_limit, "participation_limit", min_value=0.0)
-    validate_unique_axes(adv, "adv")
-    if v_cap <= 0.0 or v_lim <= 0.0:
-        raise ValueError("Parameters 'capital' and 'participation_limit' must be > 0.")
-
+    v_cap = validate_float(capital, "capital", min_exclusive=0.0)
+    v_lim = validate_float(
+        participation_limit, "participation_limit", min_exclusive=0.0, max_inclusive=1.0
+    )
+    adv = validate_and_sort_time_series(adv, "adv")
+    if not isinstance(rebalances, pd.DataFrame):
+        raise TypeError(
+            f"Parameter 'rebalances' must be a pandas DataFrame, got {type(rebalances).__name__}."
+        )
     if rebalances.empty:
         return {
             "n_trades": 0.0,
@@ -733,7 +744,11 @@ def capacity_stress(
             "implied_capital_cap": math.nan,
         }
 
+    if "trade_value" not in rebalances.columns:
+        raise ValueError("Parameter 'rebalances' must contain a 'trade_value' column.")
     tv_series = rebalances["trade_value"].astype(np.float64)
+    if np.isinf(tv_series.to_numpy(dtype=np.float64, copy=False)).any():
+        raise ValueError("Parameter 'rebalances[trade_value]' must not contain +/-inf values.")
     n_nan_tv = int(tv_series.isna().sum())
     nonzero = rebalances[tv_series.abs() > 0.0]
     n_trades = int(len(nonzero))

@@ -4,6 +4,9 @@ from __future__ import annotations
 
 from factor_evaluation._groups import spearman_1d
 from factor_evaluation.admission import (
+    ADMITTED_ROUTES,
+    ALL_ROUTES,
+    ALLOWED_MANIFEST_SCHEMAS,
     AdmissionGateCheck,
     BatchAdmissionResult,
     FactorAdmissionResult,
@@ -16,17 +19,18 @@ from factor_evaluation.admission import (
     compute_manifest_sha256,
     evaluate_factor_lifecycle,
     export_admitted_factors_manifest,
-)
-from factor_evaluation.conditional import (
-    ConditionalRegimeConfig,
-    ConditionalRegimeResult,
-    evaluate_conditional_regime,
+    validate_factor_manifest,
 )
 from factor_evaluation.attribution import (
     FactorCrowdingResult,
     PureFactorReturnResult,
     factor_crowding_metrics,
     pure_factor_returns,
+)
+from factor_evaluation.conditional import (
+    ConditionalRegimeConfig,
+    ConditionalRegimeResult,
+    evaluate_conditional_regime,
 )
 from factor_evaluation.governance import shrunk_ir_weights
 from factor_evaluation.hygiene import (
@@ -156,7 +160,11 @@ __all__ = [
     "audit_factor_batch",
     "audit_factor_stream",
     "compute_manifest_sha256",
+    "ADMITTED_ROUTES",
+    "ALL_ROUTES",
+    "ALLOWED_MANIFEST_SCHEMAS",
     "export_admitted_factors_manifest",
+    "validate_factor_manifest",
     "ConditionalRegimeConfig",
     "ConditionalRegimeResult",
     "evaluate_conditional_regime",

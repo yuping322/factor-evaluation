@@ -12,6 +12,7 @@ from factor_evaluation._groups import spearman_1d
 from factor_evaluation._validate import (
     validate_aligned_axes,
     validate_and_reindex_eligible,
+    validate_and_sort_time_series,
     validate_eligible_frame,
     validate_float,
     validate_int,
@@ -163,8 +164,8 @@ def diagnose_lead_lag(
     v_max = validate_int(max_shift, "max_shift", min_value=1)
     v_min_cs = validate_int(min_cross_section, "min_cross_section", min_value=2)
     v_ratio = validate_float(leak_ratio_threshold, "leak_ratio_threshold", min_exclusive=0.0)
-    validate_unique_axes(factor, "factor")
-    validate_unique_axes(period_returns, "period_returns")
+    factor = validate_and_sort_time_series(factor, "factor")
+    period_returns = validate_and_sort_time_series(period_returns, "period_returns")
     if eligible is not None:
         validate_unique_axes(eligible, "eligible")
 
@@ -241,8 +242,8 @@ def audit_pit_truncation(
 ) -> PitTruncationAuditResult:
     """Verify historical factor/signal outputs up to ``cutoff_date`` do not change when future data is truncated."""
     v_atol = validate_float(atol, "atol", min_value=0.0)
-    validate_unique_axes(full_output, "full_output")
-    validate_unique_axes(truncated_output, "truncated_output")
+    full_output = validate_and_sort_time_series(full_output, "full_output")
+    truncated_output = validate_and_sort_time_series(truncated_output, "truncated_output")
     if cutoff_date is None:
         cutoff = pd.Timestamp(truncated_output.index.max())
     else:
@@ -288,7 +289,7 @@ def audit_return_panel(
 ) -> ReturnPanelAuditResult:
     """Audit a wide return panel for missingness, zero-return padding, infinities, and extremes."""
     v_ext = validate_float(extreme_threshold, "extreme_threshold", min_exclusive=0.0)
-    validate_unique_axes(returns, "returns")
+    returns = validate_and_sort_time_series(returns, "returns")
     arr = returns.to_numpy(dtype=np.float64, copy=False)
     total = arr.size
     if total == 0:
@@ -337,7 +338,7 @@ def detect_zero_inflation(
     """Flag factors dominated by exact zeros or a single repeated tie value."""
     v_thr = validate_float(threshold, "threshold", min_exclusive=0.0, max_inclusive=1.0)
     v_min = validate_int(min_cross_section, "min_cross_section", min_value=1)
-    validate_unique_axes(factor, "factor")
+    factor = validate_and_sort_time_series(factor, "factor")
     f_arr = factor.to_numpy(dtype=np.float64, copy=False)
     e_arr = (
         validate_and_reindex_eligible(eligible, factor.index, factor.columns, "eligible")
@@ -391,8 +392,8 @@ def diagnose_scale_exposure(
     """Measure average cross-sectional Spearman exposure of a factor to market-cap scale."""
     v_thr = validate_float(threshold, "threshold", min_exclusive=0.0, max_inclusive=1.0)
     v_min = validate_int(min_cross_section, "min_cross_section", min_value=2)
-    validate_unique_axes(factor, "factor")
-    validate_unique_axes(market_cap, "market_cap")
+    factor = validate_and_sort_time_series(factor, "factor")
+    market_cap = validate_and_sort_time_series(market_cap, "market_cap")
     if eligible is not None:
         validate_unique_axes(eligible, "eligible")
 

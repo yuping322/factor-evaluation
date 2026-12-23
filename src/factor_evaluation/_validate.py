@@ -306,6 +306,30 @@ def validate_and_sort_time_series(
     return obj
 
 
+
+def validate_and_sort_label_series(
+    obj: pd.Series,
+    name: str,
+) -> pd.Series:
+    """Validate unique index, tz-naive/non-NaT dates, and sort chronologically for label/regime Series."""
+    if not isinstance(obj, pd.Series):
+        raise TypeError(
+            f"Parameter '{name}' must be a pandas Series, got {type(obj).__name__}."
+        )
+    idx = obj.index
+    if not idx.is_unique:
+        raise ValueError(f"Parameter '{name}' index must not contain duplicate labels.")
+    if isinstance(idx, pd.DatetimeIndex):
+        if idx.tz is not None:
+            raise ValueError(f"Parameter '{name}' must have a timezone-naive date index.")
+        if idx.isna().any():
+            raise ValueError(f"Parameter '{name}' date index must not contain NaT values.")
+        _check_ns_bounds(idx, name)
+    if len(idx) > 1 and not idx.is_monotonic_increasing:
+        return obj.sort_index()
+    return obj
+
+
 def validate_sign(value: Any, name: str = "direction") -> Literal[1, -1]:
     """Validate a strict integer sign (+1 or -1), rejecting booleans."""
     if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, np.integer)):
@@ -340,6 +364,15 @@ def validate_and_reindex_eligible(
     if reindexed.isna().any().any():
         raise ValueError(f"Parameter '{name}' must not contain missing values.")
     return reindexed.to_numpy(dtype=bool, copy=True)
+
+
+def validate_non_empty_str(value: Any, name: str) -> str:
+    """Validate a non-empty, non-blank string identifier."""
+    if not isinstance(value, str):
+        raise TypeError(f"Parameter '{name}' must be a string, got {type(value).__name__}.")
+    if not value.strip():
+        raise ValueError(f"Parameter '{name}' must be a non-empty string.")
+    return value
 
 
 def descending_score_key(score: float, name: str) -> tuple[int, float, str]:

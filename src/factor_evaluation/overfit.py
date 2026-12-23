@@ -153,7 +153,7 @@ def placebo_test(
     n_holdings = validate_int(n_holdings, "n_holdings", min_value=1)
     periods_per_year = validate_int(periods_per_year, "periods_per_year", min_value=1)
     cost_per_rebalance = validate_float(cost_per_rebalance, "cost_per_rebalance", min_value=0.0)
-    validate_unique_axes(asset_returns, "asset_returns")
+    asset_returns = validate_and_sort_time_series(asset_returns, "asset_returns")
     validate_unique_axes(eligible_mask, "eligible_mask")
 
     obs_sorted = validate_and_sort_time_series(observed_returns, "observed_returns")
@@ -326,8 +326,8 @@ def circular_shift_placebo(
     v_min_cs = validate_int(min_cross_section, "min_cross_section", min_value=2)
     if method not in ("pearson", "rank"):
         raise ValueError(f"method must be 'pearson' or 'rank', got {method!r}.")
-    validate_unique_axes(factor, "factor")
-    validate_unique_axes(forward_returns, "forward_returns")
+    factor = validate_and_sort_time_series(factor, "factor")
+    forward_returns = validate_and_sort_time_series(forward_returns, "forward_returns")
     if eligible is not None:
         validate_unique_axes(eligible, "eligible")
 
@@ -392,8 +392,8 @@ def cross_section_shift_placebo(
     v_min_cs = validate_int(min_cross_section, "min_cross_section", min_value=2)
     if method not in ("pearson", "rank"):
         raise ValueError(f"method must be 'pearson' or 'rank', got {method!r}.")
-    validate_unique_axes(factor, "factor")
-    validate_unique_axes(forward_returns, "forward_returns")
+    factor = validate_and_sort_time_series(factor, "factor")
+    forward_returns = validate_and_sort_time_series(forward_returns, "forward_returns")
     if eligible is not None:
         validate_unique_axes(eligible, "eligible")
 

@@ -16,7 +16,7 @@ from factor_evaluation._validate import (
     validate_and_sort_time_series,
     validate_float,
     validate_int,
-    validate_unique_axes,
+    validate_non_empty_str,
 )
 from factor_evaluation.orthogonality import cluster_deduplicate
 from factor_evaluation.overfit import adjust_pvalues
@@ -44,6 +44,15 @@ class ScreeningConfig:
     cluster_corr_threshold: float = 0.70
 
     def __post_init__(self) -> None:
+        for _d_name, _d_val in (
+            ("split_date", self.split_date),
+            ("recent_start_date", self.recent_start_date),
+        ):
+            if not isinstance(_d_val, str) or not _d_val.strip():
+                raise ValueError(f"Parameter '{_d_name}' must be a valid date string, got {_d_val!r}.")
+            ts = pd.Timestamp(_d_val)
+            if pd.isna(ts):
+                raise ValueError(f"Parameter '{_d_name}' must be a valid date string, got {_d_val!r}.")
         validate_int(self.nw_lags, "nw_lags", min_value=0)
         if self.fdr_method not in ("BH", "BY"):
             raise ValueError(f"fdr_method must be 'BH' or 'BY', got {self.fdr_method!r}")
@@ -156,10 +165,14 @@ def evaluate_factor_robustness(
       on the discovery window.
     """
     cfg = ScreeningConfig() if config is None else config
+    factor_name = validate_non_empty_str(factor_name, "factor_name")
+    coverage = validate_float(coverage, "coverage", min_value=0.0, max_inclusive=1.0)
     if not isinstance(autocorr_1d, (bool, np.bool_)) and isinstance(
         autocorr_1d, (int, float, np.integer, np.floating)
     ):
         ac = float(autocorr_1d)
+        if math.isinf(ac):
+            raise ValueError(f"autocorr_1d must be finite or NaN, got {ac}.")
         if math.isfinite(ac) and not (-1.0 <= ac <= 1.0):
             raise ValueError(f"autocorr_1d must lie in [-1, 1], got {ac}.")
     else:
@@ -378,6 +391,25 @@ def apply_screening_gates(
 
     if df.empty:
         return df
+    required_cols = (
+        "factor",
+        "n_obs",
+        "n_years",
+        "full_mean_ic",
+        "coverage",
+        "split_sign_consistent",
+        "disc_mean_ic",
+        "oos_mean_ic",
+        "loyo_mean_ic",
+        "pos_year_ratio",
+        "loyo_pos_year_ratio",
+        "decay_ratio",
+    )
+    missing_cols = [c for c in required_cols if c not in df.columns]
+    if missing_cols:
+        raise ValueError(
+            f"apply_screening_gates missing required columns: {missing_cols}."
+        )
     if not df["factor"].astype(str).is_unique:
         raise ValueError(
             "Duplicate factor names detected in apply_screening_gates; factor names must be unique."
@@ -491,7 +523,7 @@ def cluster_and_deduplicate(
     min_periods: int = 200,
 ) -> pd.DataFrame:
     """Greedy IC-series clustering delegating to ``orthogonality.cluster_deduplicate(mode='ic_series')``."""
-    validate_unique_axes(ic_matrix, "ic_matrix")
+    ic_matrix = validate_and_sort_time_series(ic_matrix, "ic_matrix")
     corr_threshold = validate_float(
         corr_threshold, "corr_threshold", min_exclusive=0.0, max_inclusive=1.0
     )
@@ -499,6 +531,11 @@ def cluster_and_deduplicate(
     df = screened_df.copy()
     if df.empty:
         return df
+    missing_cols = [c for c in ("factor", "status", "robust_score") if c not in df.columns]
+    if missing_cols:
+        raise ValueError(
+            f"cluster_and_deduplicate missing required columns: {missing_cols}."
+        )
     if not df["factor"].astype(str).is_unique:
         raise ValueError(
             "Duplicate factor names detected in cluster_and_deduplicate; factor names must be unique."

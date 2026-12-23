@@ -8,14 +8,21 @@ alpha inside their target market regimes.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Collection, Sequence
 from dataclasses import dataclass
-import math
 from typing import Any
 
 import numpy as np
 import pandas as pd
 
+from factor_evaluation._validate import (
+    validate_and_sort_label_series,
+    validate_and_sort_time_series,
+    validate_float,
+    validate_int,
+    validate_non_empty_str,
+)
 from factor_evaluation.admission import AdmissionGateCheck, FactorRouteDecision
 
 
@@ -40,6 +47,36 @@ class ConditionalRegimeConfig:
     hac_lags: int = 5
     random_seed: int = 20261221
     annualization_factor: float = 252.0
+
+    def __post_init__(self) -> None:
+        self.validate()
+
+    def validate(self) -> None:
+        """Validate all numeric/integer bounds (rejecting booleans and NaNs)."""
+        validate_float(self.target_icir_min, "target_icir_min")
+        validate_float(self.interaction_tstat_min, "interaction_tstat_min")
+        validate_int(self.min_active_days, "min_active_days", min_value=2)
+        validate_int(self.min_distinct_episodes, "min_distinct_episodes", min_value=1)
+        validate_int(self.min_episode_gap_days, "min_episode_gap_days", min_value=0)
+        validate_float(self.loeo_min_icir, "loeo_min_icir")
+        validate_float(self.off_regime_mean_ic_min, "off_regime_mean_ic_min")
+        validate_float(self.off_regime_floor_ic_min, "off_regime_floor_ic_min")
+        validate_int(self.lag_stress_days, "lag_stress_days", min_value=1)
+        validate_float(self.lag_stress_icir_min, "lag_stress_icir_min")
+        validate_float(
+            self.lag_stress_retention_min, "lag_stress_retention_min", min_value=0.0
+        )
+        validate_int(self.permutation_trials, "permutation_trials", min_value=1)
+        validate_int(self.permutation_block_size, "permutation_block_size", min_value=1)
+        validate_float(
+            self.permutation_pvalue_max,
+            "permutation_pvalue_max",
+            min_exclusive=0.0,
+            max_inclusive=1.0,
+        )
+        validate_int(self.hac_lags, "hac_lags", min_value=0)
+        validate_int(self.random_seed, "random_seed", min_value=0)
+        validate_float(self.annualization_factor, "annualization_factor", min_exclusive=0.0)
 
 
 @dataclass(frozen=True, slots=True)
@@ -253,13 +290,21 @@ def evaluate_conditional_regime(
     regime_affinity_override : int, optional
         Explicit affinity in ``{-1, 0, 1}``; inferred from ``target_regimes`` when omitted.
     """
+    factor_name = validate_non_empty_str(factor_name, "factor_name")
     cfg = config or ConditionalRegimeConfig()
+    cfg.validate()
+    if isinstance(target_regimes, (str, bytes)):
+        raise TypeError("target_regimes must be a sequence of regime strings, not a bare string.")
     targets = tuple(sorted({str(r).strip().upper() for r in target_regimes if str(r).strip()}))
     if not targets:
         raise ValueError("target_regimes must contain at least one non-empty regime label.")
 
     if regime_affinity_override is not None:
-        if regime_affinity_override not in (-1, 0, 1):
+        if isinstance(regime_affinity_override, (bool, np.bool_)) or regime_affinity_override not in (
+            -1,
+            0,
+            1,
+        ):
             raise ValueError(
                 f"regime_affinity_override must be in {{-1, 0, 1}}; got {regime_affinity_override!r}"
             )
@@ -267,14 +312,25 @@ def evaluate_conditional_regime(
     else:
         affinity = _infer_regime_affinity(targets)
 
-    # Align and sort chronologically
-    ic_clean = pd.to_numeric(ic_series, errors="coerce").astype(np.float64)
-    reg_clean = regime_series.astype(str).str.strip().str.upper()
+    # Validate unique timestamps, sort chronologically, and guard None/NA BEFORE str coercion
+    ic_sorted = validate_and_sort_time_series(ic_series, "ic_series")
+    reg_sorted = validate_and_sort_label_series(regime_series, "regime_series")
+    ic_clean = pd.to_numeric(ic_sorted, errors="coerce").astype(np.float64)
+    reg_notna = reg_sorted.notna()
+    reg_clean = reg_sorted.where(reg_notna, "").astype(str).str.strip().str.upper()
     common_idx = ic_clean.index.intersection(reg_clean.index).sort_values()
 
     ic_aligned = ic_clean.reindex(common_idx).to_numpy(dtype=np.float64)
+    reg_notna_aligned = reg_notna.reindex(common_idx, fill_value=False).to_numpy(dtype=bool)
     reg_aligned = reg_clean.reindex(common_idx).to_numpy(dtype=object)
-    valid_mask = np.isfinite(ic_aligned) & (reg_aligned != "NAN") & (reg_aligned != "")
+    valid_mask = (
+        np.isfinite(ic_aligned)
+        & reg_notna_aligned
+        & (reg_aligned != "")
+        & (reg_aligned != "NAN")
+        & (reg_aligned != "NONE")
+        & (reg_aligned != "<NA>")
+    )
     ic_arr = ic_aligned[valid_mask]
     reg_arr = reg_aligned[valid_mask]
 
@@ -305,7 +361,11 @@ def evaluate_conditional_regime(
         for drop_i in range(n_episodes):
             keep_idx = np.concatenate([ep for j, ep in enumerate(episodes) if j != drop_i])
             loeo_icirs.append(_annualized_icir(ic_arr[keep_idx], cfg.annualization_factor))
-        loeo_min = float(np.nanmin(loeo_icirs)) if loeo_icirs else float("nan")
+        loeo_min = (
+            float(min(loeo_icirs))
+            if loeo_icirs and all(math.isfinite(x) for x in loeo_icirs)
+            else float("nan")
+        )
     else:
         loeo_min = float("nan")
     c3_pass = (
@@ -347,10 +407,13 @@ def evaluate_conditional_regime(
         if math.isfinite(target_icir) and target_icir > 0.0
         else cfg.lag_stress_icir_min
     )
-    c5_threshold = min(cfg.lag_stress_icir_min, retention_floor) if math.isfinite(retention_floor) else cfg.lag_stress_icir_min
-    c5_pass = math.isfinite(lag5_icir) and lag5_icir >= max(cfg.lag_stress_icir_min, 0.0) and (
-        not math.isfinite(target_icir) or target_icir <= 0.0 or lag5_icir >= retention_floor
+    base_c5_floor = max(cfg.lag_stress_icir_min, 0.0)
+    c5_threshold = (
+        max(base_c5_floor, retention_floor)
+        if math.isfinite(target_icir) and target_icir > 0.0 and math.isfinite(retention_floor)
+        else base_c5_floor
     )
+    c5_pass = math.isfinite(lag5_icir) and lag5_icir >= c5_threshold
 
     # C6: Circular-block permutation null
     perm_p = _circular_block_permutation_pvalue(

@@ -10,6 +10,7 @@ import json
 import math
 import os
 import tempfile
+import warnings
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
@@ -24,9 +25,11 @@ from factor_evaluation._math import student_t_two_sided_pvalue
 from factor_evaluation._validate import (
     descending_score_key,
     validate_and_reindex_eligible,
+    validate_and_sort_label_series,
     validate_and_sort_time_series,
     validate_float,
     validate_int,
+    validate_non_empty_str,
     validate_numeric_frame,
     validate_sign,
     validate_wide_frame_axes,
@@ -51,6 +54,15 @@ FactorRouteDecision = Literal[
     "CONDITIONAL_REGIME",
     "REJECT",
 ]
+ADMITTED_ROUTES: tuple[str, ...] = (
+    "MAIN_POOL",
+    "GATE_ONLY",
+    "ENTRY_OVERLAY",
+    "REGIME_SCOPED",
+    "CONDITIONAL_REGIME",
+)
+ALL_ROUTES: tuple[str, ...] = (*ADMITTED_ROUTES, "REJECT")
+ALLOWED_MANIFEST_SCHEMAS: tuple[str, ...] = ("factor_manifest/1.0",)
 
 
 @dataclass(frozen=True, slots=True)
@@ -181,6 +193,7 @@ class BatchAdmissionResult:
     entry_overlay: tuple[str, ...]
     rejected: tuple[str, ...]
     regime_scoped: tuple[str, ...] = ()
+    conditional_regime: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -188,6 +201,7 @@ class BatchAdmissionResult:
             "gate_only": list(self.gate_only),
             "entry_overlay": list(self.entry_overlay),
             "regime_scoped": list(self.regime_scoped),
+            "conditional_regime": list(self.conditional_regime),
             "rejected": list(self.rejected),
             "results": {k: v.to_dict() for k, v in self.results.items()},
         }
@@ -200,8 +214,81 @@ def compute_manifest_sha256(manifest: Mapping[str, Any]) -> str:
     and ``strategy-evaluation`` produce bit-identical verification hashes.
     """
     payload = {k: v for k, v in manifest.items() if k != "manifest_sha256"}
-    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def validate_factor_manifest(raw: Mapping[str, Any]) -> list[str]:
+    """Fail-closed canonical validator for ``factor_manifest/1.0`` payloads.
+
+    Single source of truth shared by ``export_admitted_factors_manifest`` and
+    ``factor-eval verify-manifest``. Returns a list of human-readable error strings
+    (empty list means valid).
+    """
+    errors: list[str] = []
+    if not isinstance(raw, Mapping):
+        return ["Manifest root must be a JSON object"]
+    sv = raw.get("schema_version")
+    if sv not in ALLOWED_MANIFEST_SCHEMAS:
+        errors.append(f"Unsupported schema_version={sv!r}; expected {ALLOWED_MANIFEST_SCHEMAS}")
+
+    digest = raw.get("manifest_sha256")
+    if digest is not None:
+        expected = compute_manifest_sha256(raw)
+        if not isinstance(digest, str) or digest != expected:
+            errors.append(
+                f"manifest_sha256 tamper mismatch: got {digest!r}, expected {expected!r}"
+            )
+
+    factors = raw.get("factors")
+    if not isinstance(factors, Mapping):
+        errors.append("Missing or non-object 'factors' mapping")
+        return errors
+
+    for fname, entry in factors.items():
+        if not isinstance(entry, Mapping):
+            errors.append(f"factors[{fname!r}] must be an object")
+            continue
+        route = entry.get("route")
+        if route not in ADMITTED_ROUTES:
+            errors.append(
+                f"factors[{fname!r}] invalid route={route!r}; expected {ADMITTED_ROUTES}"
+            )
+        direction = entry.get("direction")
+        if isinstance(direction, bool) or direction not in (-1, 1):
+            errors.append(
+                f"factors[{fname!r}] invalid direction={direction!r}; expected 1 or -1"
+            )
+        bh = entry.get("best_horizon")
+        if isinstance(bh, bool) or not isinstance(bh, int) or bh < 1:
+            errors.append(f"factors[{fname!r}] invalid best_horizon={bh!r}; expected int >= 1")
+        if "gate6_pass" in entry and not isinstance(entry["gate6_pass"], bool):
+            errors.append(
+                f"factors[{fname!r}] invalid gate6_pass={entry['gate6_pass']!r}; expected bool"
+            )
+        if route == "CONDITIONAL_REGIME":
+            tr = entry.get("target_regimes")
+            if (
+                not isinstance(tr, list)
+                or len(tr) == 0
+                or any(not isinstance(x, str) or not x.strip() for x in tr)
+            ):
+                errors.append(
+                    f"factors[{fname!r}] CONDITIONAL_REGIME requires non-empty list of target_regimes, got {tr!r}"
+                )
+        elif "target_regimes" in entry:
+            tr = entry["target_regimes"]
+            if not isinstance(tr, list) or any(not isinstance(x, str) or not x.strip() for x in tr):
+                errors.append(
+                    f"factors[{fname!r}] invalid target_regimes={tr!r}; expected list of non-empty strings"
+                )
+        if "regime_affinity" in entry:
+            ra = entry["regime_affinity"]
+            if isinstance(ra, bool) or ra not in (-1, 0, 1):
+                errors.append(
+                    f"factors[{fname!r}] invalid regime_affinity={ra!r}; expected -1, 0, or 1"
+                )
+    return errors
 
 
 def evaluate_factor_lifecycle(
@@ -738,7 +825,8 @@ def _evaluate_long_only_gate(
     )
 
     if benchmark_returns is not None:
-        bench = pd.to_numeric(benchmark_returns.reindex(valid_dates), errors="coerce").fillna(0.0)
+        bench_sorted = validate_and_sort_time_series(benchmark_returns, "benchmark_returns")
+        bench = bench_sorted.reindex(valid_dates).astype(np.float64).fillna(0.0)
     else:
         bench = r_sub.where(e_sub).mean(axis=1).fillna(0.0)
 
@@ -897,6 +985,7 @@ def audit_factor_admission(
     after ``t + entry_shift``) so IC gates and net-of-cost portfolio gates share
     identical tradable timing.
     """
+    factor_name = validate_non_empty_str(factor_name, "factor_name")
     entry_shift = validate_int(entry_shift, "entry_shift", min_value=0)
     primary_horizon = validate_int(primary_horizon, "primary_horizon", min_value=1)
     min_cross_section = validate_int(min_cross_section, "min_cross_section", min_value=2)
@@ -985,9 +1074,16 @@ def audit_factor_admission(
     validate_wide_frame_axes(close, "close")
     validate_numeric_frame(close, "close")
     validate_wide_frame_axes(eligible, "eligible")
+    if benchmark_returns is not None:
+        benchmark_returns = validate_and_sort_time_series(
+            benchmark_returns, "benchmark_returns"
+        )
+        if np.isinf(benchmark_returns.to_numpy(dtype=np.float64, copy=False)).any():
+            raise ValueError("Parameter 'benchmark_returns' must not contain +/-inf values.")
     if existing_library is not None:
         for lib_name, lib_df in existing_library.items():
             validate_wide_frame_axes(lib_df, f"existing_library[{lib_name!r}]")
+            validate_numeric_frame(lib_df, f"existing_library[{lib_name!r}]")
 
     # Gate 0 (optional/hard): PIT truncation causality audit
     g0: AdmissionGateCheck | None = None
@@ -1049,8 +1145,15 @@ def audit_factor_admission(
 
     # Optional regime window mask (applied after full-calendar forward returns)
     if regime_mask is not None:
-        rm_aligned = regime_mask.reindex(common_dates).fillna(False).astype(bool)
-        masked_dates = common_dates[rm_aligned.to_numpy()]
+        rm_sorted = validate_and_sort_label_series(regime_mask, "regime_mask")
+        if not pd.api.types.is_bool_dtype(rm_sorted.dtype):
+            raise TypeError(
+                f"Parameter 'regime_mask' must have boolean dtype, got {rm_sorted.dtype}."
+            )
+        if rm_sorted.isna().any():
+            raise ValueError("Parameter 'regime_mask' must not contain NaN/NA values.")
+        rm_aligned = rm_sorted.reindex(common_dates, fill_value=False).to_numpy(dtype=bool)
+        masked_dates = common_dates[rm_aligned]
         if len(masked_dates) == 0:
             raise ValueError("regime_mask selected zero overlapping dates")
         common_dates = masked_dates
@@ -1703,6 +1806,13 @@ def audit_factor_batch(
     if directions is not None:
         for k_dir, v_dir in directions.items():
             validate_sign(v_dir, f"directions[{k_dir!r}]")
+    validate_wide_frame_axes(close, "close")
+    validate_numeric_frame(close, "close")
+    validate_wide_frame_axes(eligible, "eligible")
+    if existing_library is not None:
+        for lib_name, lib_df in existing_library.items():
+            validate_wide_frame_axes(lib_df, f"existing_library[{lib_name!r}]")
+            validate_numeric_frame(lib_df, f"existing_library[{lib_name!r}]")
     if not candidates:
         return BatchAdmissionResult(
             results={},
@@ -1712,17 +1822,11 @@ def audit_factor_batch(
             entry_overlay=(),
             rejected=(),
             regime_scoped=(),
+            conditional_regime=(),
         )
-
-    validate_wide_frame_axes(close, "close")
-    validate_numeric_frame(close, "close")
-    validate_wide_frame_axes(eligible, "eligible")
     if not isolate_candidate_errors:
         for cand_name, cand_df in candidates.items():
             validate_wide_frame_axes(cand_df, f"candidates[{cand_name!r}]")
-    if existing_library is not None:
-        for lib_name, lib_df in existing_library.items():
-            validate_wide_frame_axes(lib_df, f"existing_library[{lib_name!r}]")
 
     global_dir: Literal[1, -1] | None = audit_kwargs.pop("direction", None)
 
@@ -1797,11 +1901,6 @@ def audit_factor_batch(
     active_gate_library: dict[str, pd.DataFrame] = {}
     active_overlay_library: dict[str, pd.DataFrame] = {}
     results: dict[str, FactorAdmissionResult] = {}
-    main_pool: list[str] = []
-    gate_only: list[str] = []
-    entry_overlay: list[str] = []
-    regime_scoped: list[str] = []
-    rejected: list[str] = []
     rows: list[dict[str, Any]] = []
     use_abs_daily_corr = bool(audit_kwargs.get("use_abs_daily_corr", True))
     min_overlap_dates = int(audit_kwargs.get("min_overlap_dates", 0))
@@ -1913,32 +2012,42 @@ def audit_factor_batch(
             )
 
         results[name] = res
-        if res.route == "MAIN_POOL":
-            main_pool.append(name)
-            active_library[name] = candidates[name]
-        elif res.route == "REGIME_SCOPED":
-            regime_scoped.append(name)
+        if res.route in ("MAIN_POOL", "CONDITIONAL_REGIME"):
             active_library[name] = candidates[name]
         elif res.route == "GATE_ONLY":
-            gate_only.append(name)
             active_gate_library[name] = candidates[name]
         elif res.route == "ENTRY_OVERLAY":
-            entry_overlay.append(name)
             active_overlay_library[name] = candidates[name]
-        else:
-            rejected.append(name)
 
         rows.append(_summary_row(res, q_val))
 
+    return _build_batch_admission_result(results, rows)
+
+
+
+def _build_batch_admission_result(
+    results: dict[str, FactorAdmissionResult],
+    rows: list[dict[str, Any]],
+) -> BatchAdmissionResult:
+    """Single source of truth for partitioning admitted results into route buckets."""
+    buckets: dict[str, list[str]] = {r: [] for r in ALL_ROUTES}
+    for name, res in results.items():
+        if res.route in buckets:
+            buckets[res.route].append(name)
+        else:
+            raise ValueError(
+                f"Factor {name!r} has unrecognized route={res.route!r}; expected one of {ALL_ROUTES}."
+            )
     summary_df = pd.DataFrame(rows, columns=_BATCH_SUMMARY_COLS)
     return BatchAdmissionResult(
         results=results,
         summary=summary_df,
-        main_pool=tuple(main_pool),
-        gate_only=tuple(gate_only),
-        entry_overlay=tuple(entry_overlay),
-        rejected=tuple(rejected),
-        regime_scoped=tuple(regime_scoped),
+        main_pool=tuple(buckets["MAIN_POOL"]),
+        gate_only=tuple(buckets["GATE_ONLY"]),
+        entry_overlay=tuple(buckets["ENTRY_OVERLAY"]),
+        rejected=tuple(buckets["REJECT"]),
+        regime_scoped=tuple(buckets["REGIME_SCOPED"]),
+        conditional_regime=tuple(buckets["CONDITIONAL_REGIME"]),
     )
 
 
@@ -1985,6 +2094,22 @@ def _deserialize_admission_result(obj: Mapping[str, Any]) -> FactorAdmissionResu
         ic_retention_ratio=_f("ic_retention_ratio"),
         non_overlapping_n=int(obj.get("non_overlapping_n", 0)),
         valid_regime=str(obj.get("valid_regime", "")),
+        target_regimes=tuple(str(x) for x in obj.get("target_regimes", ())),
+        regime_affinity=int(obj.get("regime_affinity", 0)),
+        conditional_icir_by_regime=(
+            {
+                str(k): (float("nan") if v is None else float(v))
+                for k, v in obj["conditional_icir_by_regime"].items()
+            }
+            if isinstance(obj.get("conditional_icir_by_regime"), Mapping)
+            else None
+        ),
+        off_regime_floor_ic=_f("off_regime_floor_ic"),
+        conditional_audit_meta=(
+            dict(obj["conditional_audit_meta"])
+            if isinstance(obj.get("conditional_audit_meta"), Mapping)
+            else None
+        ),
         eval_window_days=int(obj.get("eval_window_days", 0)),
     )
 
@@ -2036,6 +2161,18 @@ def audit_factor_stream(
     entry_shift = validate_int(entry_shift, "entry_shift", min_value=0)
     min_cross_section = validate_int(min_cross_section, "min_cross_section", min_value=2)
 
+    if directions is not None:
+        for k_dir, v_dir in directions.items():
+            validate_sign(v_dir, f"directions[{k_dir!r}]")
+    if existing_library is not None:
+        for lib_name, lib_df in existing_library.items():
+            validate_wide_frame_axes(lib_df, f"existing_library[{lib_name!r}]")
+            validate_numeric_frame(lib_df, f"existing_library[{lib_name!r}]")
+
+    validate_wide_frame_axes(close, "close")
+    validate_numeric_frame(close, "close")
+    validate_wide_frame_axes(eligible, "eligible")
+
     names = list(factor_names)
     if not names:
         return BatchAdmissionResult(
@@ -2046,11 +2183,10 @@ def audit_factor_stream(
             entry_overlay=(),
             rejected=(),
             regime_scoped=(),
+            conditional_regime=(),
         )
-
-    validate_wide_frame_axes(close, "close")
-    validate_numeric_frame(close, "close")
-    validate_wide_frame_axes(eligible, "eligible")
+    if total_trials is not None:
+        total_trials = validate_int(total_trials, "total_trials", min_value=len(names))
 
     global_dir: Literal[1, -1] | None = audit_kwargs.pop("direction", None)
     exec_px_opt = audit_kwargs.get("execution_price")
@@ -2099,14 +2235,20 @@ def audit_factor_stream(
             if res.admitted:
                 try:
                     f_compact = loader(name).astype(np.float32, copy=False)
-                    if res.route in ("MAIN_POOL", "REGIME_SCOPED"):
+                    if res.route in ("MAIN_POOL", "REGIME_SCOPED", "CONDITIONAL_REGIME"):
                         active_library[name] = f_compact
                     elif res.route == "GATE_ONLY":
                         active_gate_library[name] = f_compact
                     elif res.route == "ENTRY_OVERLAY":
                         active_overlay_library[name] = f_compact
-                except Exception:
-                    pass
+                except Exception as exc:
+                    if not isolate_candidate_errors:
+                        raise
+                    warnings.warn(
+                        f"Failed to reload checkpointed admitted factor {name!r} for Gate 4 dedup: {exc}",
+                        UserWarning,
+                        stacklevel=2,
+                    )
             continue
 
         f_df: pd.DataFrame | None = None
@@ -2175,7 +2317,7 @@ def audit_factor_stream(
 
         if res.admitted and f_df is not None:
             f_compact = f_df.astype(np.float32, copy=False)
-            if res.route in ("MAIN_POOL", "REGIME_SCOPED"):
+            if res.route in ("MAIN_POOL", "REGIME_SCOPED", "CONDITIONAL_REGIME"):
                 active_library[name] = f_compact
             elif res.route == "GATE_ONLY":
                 active_gate_library[name] = f_compact
@@ -2185,7 +2327,7 @@ def audit_factor_stream(
 
         if ckpt_file is not None:
             with ckpt_file.open("a", encoding="utf-8") as fh:
-                fh.write(json.dumps(res.to_dict(), ensure_ascii=False) + "\n")
+                fh.write(json.dumps(res.to_dict(), ensure_ascii=False, allow_nan=False) + "\n")
 
     # Apply global FDR across all streamed trials
     m_trials = max(len(names), int(total_trials)) if total_trials is not None else len(names)
@@ -2193,11 +2335,6 @@ def audit_factor_stream(
     fdr_q_map = dict(zip(fdr_df["hypothesis_id"], fdr_df["adjusted_p"], strict=True))
 
     final_results: dict[str, FactorAdmissionResult] = {}
-    main_pool: list[str] = []
-    gate_only: list[str] = []
-    entry_overlay: list[str] = []
-    regime_scoped: list[str] = []
-    rejected: list[str] = []
     rows: list[dict[str, Any]] = []
 
     for name in names:
@@ -2218,28 +2355,9 @@ def audit_factor_stream(
                 gates=res.gates + (fdr_gate,),
             )
         final_results[name] = res
-        if res.route == "MAIN_POOL":
-            main_pool.append(name)
-        elif res.route == "REGIME_SCOPED":
-            regime_scoped.append(name)
-        elif res.route == "GATE_ONLY":
-            gate_only.append(name)
-        elif res.route == "ENTRY_OVERLAY":
-            entry_overlay.append(name)
-        else:
-            rejected.append(name)
         rows.append(_summary_row(res, q_val))
 
-    summary_df = pd.DataFrame(rows, columns=_BATCH_SUMMARY_COLS)
-    return BatchAdmissionResult(
-        results=final_results,
-        summary=summary_df,
-        main_pool=tuple(main_pool),
-        gate_only=tuple(gate_only),
-        entry_overlay=tuple(entry_overlay),
-        rejected=tuple(rejected),
-        regime_scoped=tuple(regime_scoped),
-    )
+    return _build_batch_admission_result(final_results, rows)
 
 
 def export_admitted_factors_manifest(
@@ -2276,8 +2394,12 @@ def export_admitted_factors_manifest(
     for name, res in sorted(batch.results.items(), key=lambda kv: str(kv[0])):
         if not res.admitted or res.route == "REJECT":
             continue
+        if res.route not in ADMITTED_ROUTES:
+            raise ValueError(
+                f"Factor {name!r} has invalid admitted route={res.route!r}; expected {ADMITTED_ROUTES}."
+            )
         raw_dir = 1 if res.effective_direction is None else res.effective_direction
-        if raw_dir not in (-1, 1):
+        if isinstance(raw_dir, (bool, np.bool_)) or raw_dir not in (-1, 1):
             raise ValueError(
                 f"Factor {name!r} has invalid effective_direction={raw_dir!r}; expected 1 or -1."
             )
@@ -2322,6 +2444,10 @@ def export_admitted_factors_manifest(
 
         if res.route == "CONDITIONAL_REGIME" or res.target_regimes:
             entry["target_regimes"] = list(res.target_regimes)
+            if isinstance(res.regime_affinity, (bool, np.bool_)) or res.regime_affinity not in (-1, 0, 1):
+                raise ValueError(
+                    f"Factor {name!r} has invalid regime_affinity={res.regime_affinity!r}; expected -1, 0, or 1."
+                )
             entry["regime_affinity"] = int(res.regime_affinity)
             if res.conditional_icir_by_regime is not None:
                 entry["conditional_icir_by_regime"] = {
@@ -2350,11 +2476,14 @@ def export_admitted_factors_manifest(
         manifest["source_repo"] = str(source_repo)
 
     manifest["manifest_sha256"] = compute_manifest_sha256(manifest)
+    manifest_errors = validate_factor_manifest(manifest)
+    if manifest_errors:
+        raise ValueError(f"Generated manifest failed self-validation: {'; '.join(manifest_errors)}")
 
     if output_path is not None:
         out = Path(output_path)
         out.parent.mkdir(parents=True, exist_ok=True)
-        payload = json.dumps(manifest, indent=2, ensure_ascii=False)
+        payload = json.dumps(manifest, indent=2, ensure_ascii=False, allow_nan=False)
         fd, tmp_name = tempfile.mkstemp(
             prefix=f".{out.name}.", suffix=".tmp", dir=str(out.parent)
         )
@@ -2370,6 +2499,9 @@ def export_admitted_factors_manifest(
 
 
 __all__ = [
+    "ADMITTED_ROUTES",
+    "ALL_ROUTES",
+    "ALLOWED_MANIFEST_SCHEMAS",
     "AdmissionGateCheck",
     "BatchAdmissionResult",
     "FactorAdmissionResult",
@@ -2382,4 +2514,5 @@ __all__ = [
     "compute_manifest_sha256",
     "evaluate_factor_lifecycle",
     "export_admitted_factors_manifest",
+    "validate_factor_manifest",
 ]

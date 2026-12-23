@@ -23,6 +23,7 @@ from factor_evaluation._groups import (
 from factor_evaluation._validate import (
     descending_score_key,
     validate_and_reindex_eligible,
+    validate_and_sort_time_series,
     validate_float,
     validate_int,
     validate_unique_axes,
@@ -80,8 +81,12 @@ def _align_factor_dict(
     if not factors:
         raise ValueError("factors dictionary must be non-empty")
 
+    validated_factors: dict[str, pd.DataFrame] = {}
     for name, df in factors.items():
-        validate_unique_axes(df, f"factors[{name!r}]")
+        vdf = validate_and_sort_time_series(df, f"factors[{name!r}]")
+        assert isinstance(vdf, pd.DataFrame)
+        validated_factors[name] = vdf
+    factors = validated_factors
     if eligible is not None:
         validate_unique_axes(eligible, "eligible")
 
@@ -403,6 +408,13 @@ def _greedy_cluster_dedup(
 ) -> ClusterDeduplicationResult:
     """Shared greedy correlation-threshold deduplication used by both cross-section and IC modes."""
     if scores is not None:
+        for k_sc, v_sc in scores.items():
+            if isinstance(v_sc, (bool, np.bool_)) or not isinstance(
+                v_sc, (int, float, np.integer, np.floating)
+            ):
+                raise TypeError(
+                    f"scores[{k_sc!r}] must be a real number, got {type(v_sc).__name__}."
+                )
         priority = sorted(
             names,
             key=lambda n: descending_score_key(float(scores.get(n, 0.0)), n),
@@ -479,6 +491,7 @@ def cluster_deduplicate(
         if method not in ("spearman", "pearson"):
             raise ValueError(f"method must be 'spearman' or 'pearson', got {method!r}")
         v_min = validate_int(min_periods, "min_periods", min_value=2)
+        factors = validate_and_sort_time_series(factors, "factors")
         names = list(factors.columns)
         if not names:
             return ClusterDeduplicationResult((), (), {}, pd.DataFrame(), corr_threshold)
@@ -533,6 +546,11 @@ def tail_crash_correlation(
     min_obs = validate_int(min_tail_obs, "min_tail_obs", min_value=2)
     if returns_b is None and market_returns is None:
         raise ValueError("Provide either returns_b or market_returns.")
+    returns_a = validate_and_sort_time_series(returns_a, "returns_a")
+    if returns_b is not None:
+        returns_b = validate_and_sort_time_series(returns_b, "returns_b")
+    if market_returns is not None:
+        market_returns = validate_and_sort_time_series(market_returns, "market_returns")
     b_series = market_returns if returns_b is None else returns_b
     ref_series = market_returns if market_returns is not None else returns_a
     assert b_series is not None and ref_series is not None

@@ -13,6 +13,7 @@ import pandas as pd
 
 from factor_evaluation._validate import (
     validate_and_reindex_eligible,
+    validate_and_sort_time_series,
     validate_float,
     validate_int,
     validate_unique_axes,
@@ -97,16 +98,18 @@ def pure_factor_returns(
     ridge = validate_float(ridge, "ridge", min_value=0.0)
     periods_per_year = validate_int(periods_per_year, "periods_per_year", min_value=1)
     min_cross_section = validate_int(min_cross_section, "min_cross_section", min_value=2)
-    validate_unique_axes(factor, "factor")
-    validate_unique_axes(forward_returns, "forward_returns")
+    factor = validate_and_sort_time_series(factor, "factor")
+    forward_returns = validate_and_sort_time_series(forward_returns, "forward_returns")
     style_exposures = style_exposures or {}
     style_names = list(style_exposures.keys())
-    for s_name, s_df in style_exposures.items():
-        validate_unique_axes(s_df, f"style_exposures[{s_name!r}]")
+    style_exposures = {
+        s_name: validate_and_sort_time_series(s_df, f"style_exposures[{s_name!r}]")
+        for s_name, s_df in style_exposures.items()
+    }
     if eligible is not None:
         validate_unique_axes(eligible, "eligible")
     if weights is not None:
-        validate_unique_axes(weights, "weights")
+        weights = validate_and_sort_time_series(weights, "weights")
 
     common_dates = factor.index.intersection(forward_returns.index)
     common_assets = factor.columns.intersection(forward_returns.columns)
@@ -281,11 +284,11 @@ def factor_crowding_metrics(
         raise ValueError("At least one of activity or returns must be provided")
     z_window = validate_int(z_window, "z_window", min_value=2)
     min_cross_section = validate_int(min_cross_section, "min_cross_section", min_value=2)
-    validate_unique_axes(factor, "factor")
+    factor = validate_and_sort_time_series(factor, "factor")
     if activity is not None:
-        validate_unique_axes(activity, "activity")
+        activity = validate_and_sort_time_series(activity, "activity")
     if returns is not None:
-        validate_unique_axes(returns, "returns")
+        returns = validate_and_sort_time_series(returns, "returns")
     if eligible is not None:
         validate_unique_axes(eligible, "eligible")
 

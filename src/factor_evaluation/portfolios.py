@@ -12,6 +12,7 @@ from factor_evaluation._groups import assign_cross_section_groups
 from factor_evaluation._settlement import solve_rebalance
 from factor_evaluation._validate import (
     validate_aligned_axes,
+    validate_and_sort_time_series,
     validate_benchmark_series,
     validate_decision_dates,
     validate_direction,
@@ -826,8 +827,11 @@ def build_pool_benchmarks(
     if market_cap is not None:
         validate_wide_frame_axes(market_cap, "market_cap")
         validate_aligned_axes(asset_returns, market_cap, "asset_returns", "market_cap")
+        cap_arr = validate_numeric_frame(market_cap, "market_cap")
         # Lag market cap by 1 bar so weights are strictly known prior to day t's return.
-        cap_lag = market_cap.shift(1).to_numpy(dtype=np.float64, copy=True)
+        cap_lag = np.full_like(cap_arr, np.nan)
+        if cap_arr.shape[0] > 1:
+            cap_lag[1:] = cap_arr[:-1]
         mask_cw = mask_ew & np.isfinite(cap_lag) & (cap_lag > 0.0)
         w_sum = np.where(mask_cw, cap_lag, 0.0).sum(axis=1)
         cw = np.full(len(dates), np.nan, dtype=np.float64)
@@ -850,11 +854,25 @@ def decompose_active_return(
 ) -> dict[str, float]:
     """Decompose total active return (portfolio - market) into pool beta and selection alpha."""
     v_ppy = validate_int(periods_per_year, "periods_per_year", min_value=1)
+    port_s = validate_and_sort_time_series(portfolio_returns, "portfolio_returns")
+    mkt_s = validate_and_sort_time_series(market_returns, "market_returns")
+    pool_s = validate_and_sort_time_series(pool_returns, "pool_returns")
+    for s_name, s_obj in (
+        ("portfolio_returns", port_s),
+        ("market_returns", mkt_s),
+        ("pool_returns", pool_s),
+    ):
+        arr = s_obj.to_numpy(dtype=np.float64, copy=False)
+        if np.isinf(arr).any():
+            raise ValueError(f"Parameter '{s_name}' must not contain +/-inf values.")
+        finite = arr[np.isfinite(arr)]
+        if finite.size > 0 and float(np.min(finite)) < -1.0:
+            raise ValueError(f"Parameter '{s_name}' must be >= -1.0.")
     aligned = pd.concat(
         [
-            portfolio_returns.rename("port"),
-            market_returns.rename("mkt"),
-            pool_returns.rename("pool"),
+            port_s.rename("port"),
+            mkt_s.rename("mkt"),
+            pool_s.rename("pool"),
         ],
         axis=1,
     ).dropna()
@@ -1164,7 +1182,7 @@ def staggered_factor_portfolios(
     all_rel = pd.concat([r.relative[["benchmark_return"]] for r in tranche_results], axis=0)
     bench_ret = all_rel.groupby(level=0, sort=True)["benchmark_return"].mean()
     path_dates = bench_ret.index
-    net_unstacked = avg_groups["net_return"].unstack("group").reindex(path_dates)
+    net_unstacked = avg_groups["net_return"].unstack("group").reindex(path_dates)  # noqa: PD010
     top_g = int(groups)
     bot_g = 1
     high_net = net_unstacked[top_g] if top_g in net_unstacked.columns else pd.Series(np.nan, index=path_dates)
