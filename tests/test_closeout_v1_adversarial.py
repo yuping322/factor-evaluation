@@ -777,7 +777,7 @@ def test_export_manifest_fail_closed_and_cli_guards(tmp_path: Path) -> None:
     dates = pd.bdate_range("2022-01-03", periods=10)
     df = pd.DataFrame({"A": np.arange(10.0), "B": np.arange(10.0)}, index=dates)
     df.to_csv(fdir / "alpha1.csv")
-    df.to_parquet(fdir / "alpha1.parquet")
+    (fdir / "alpha1.parquet").write_bytes(b"")
     close_p = tmp_path / "close.csv"
     df.to_csv(close_p)
     elig_p = tmp_path / "eligible.csv"
