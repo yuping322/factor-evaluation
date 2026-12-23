@@ -380,8 +380,23 @@ def neutralize_cross_section(
             continue
 
         y_vec = f_arr[i, base_valid]
+        y_sd = float(np.std(y_vec, ddof=0))
         beta, _, _, _ = np.linalg.lstsq(x_mat, y_vec, rcond=None)
-        resid_arr[i, base_valid] = y_vec - x_mat @ beta
+        resid_vec = y_vec - x_mat @ beta
+        resid_sd = float(np.std(resid_vec, ddof=0))
+        if not math.isfinite(resid_sd) or resid_sd <= 1e-10 * max(1.0, y_sd):
+            diag_rows.append(
+                {
+                    "date": dates[i],
+                    "n_obs": n_obs,
+                    "n_cols": n_design_cols,
+                    "matrix_rank": rank,
+                    "missing_rate": miss_rate,
+                    "reason": "COLLINEAR_RESIDUAL",
+                }
+            )
+            continue
+        resid_arr[i, base_valid] = resid_vec
         diag_rows.append(
             {
                 "date": dates[i],
@@ -728,7 +743,7 @@ def capacity_stress(
     v_lim = validate_float(
         participation_limit, "participation_limit", min_exclusive=0.0, max_inclusive=1.0
     )
-    adv = validate_and_sort_time_series(adv, "adv")
+    adv = validate_and_sort_time_series(adv, "adv", allow_inf=True)
     if not isinstance(rebalances, pd.DataFrame):
         raise TypeError(
             f"Parameter 'rebalances' must be a pandas DataFrame, got {type(rebalances).__name__}."

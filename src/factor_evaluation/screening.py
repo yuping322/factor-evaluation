@@ -34,6 +34,7 @@ class ScreeningConfig:
     min_obs: int = 500
     min_years: int = 7
     min_obs_per_year: int = 60
+    min_oos_obs: int = 20
     min_coverage: float = 0.50
     min_abs_nw_t: float = 2.0
     min_split_ic: float = 0.005
@@ -60,6 +61,7 @@ class ScreeningConfig:
         validate_int(self.min_obs, "min_obs", min_value=1)
         validate_int(self.min_years, "min_years", min_value=1)
         validate_int(self.min_obs_per_year, "min_obs_per_year", min_value=1)
+        validate_int(self.min_oos_obs, "min_oos_obs", min_value=1)
         validate_float(self.min_coverage, "min_coverage", min_value=0.0, max_inclusive=1.0)
         validate_float(self.min_abs_nw_t, "min_abs_nw_t", min_value=0.0)
         validate_float(self.min_split_ic, "min_split_ic")
@@ -125,6 +127,8 @@ class FactorScreenRecord:
     disc_nw_p: float = math.nan
     nw_reason: str | None = None
     direction_reason: str | None = None
+    oos_n_obs: int = 0
+    oos_nw_reason: str | None = None
 
 
 def _safe_nw_contiguous(series_vals: np.ndarray, lags: int) -> tuple[float, float, str | None]:
@@ -181,7 +185,7 @@ def evaluate_factor_robustness(
     s_in = pd.Series(ic_series)
     if not isinstance(s_in.index, pd.DatetimeIndex):
         s_in.index = pd.to_datetime(s_in.index)
-    s_raw = validate_and_sort_time_series(s_in, "ic_series").astype(np.float64)
+    s_raw = validate_and_sort_time_series(s_in, "ic_series", allow_inf=True).astype(np.float64)
     s_raw = s_raw.replace([np.inf, -np.inf], np.nan)
     s = s_raw.dropna()
 
@@ -260,7 +264,7 @@ def evaluate_factor_robustness(
     disc_nw_t, disc_nw_p, disc_nw_reason = _safe_nw_contiguous(
         (disc_raw_full * sign_mul).to_numpy(dtype=np.float64), cfg.nw_lags
     )
-    oos_nw_t, _, _ = _safe_nw_contiguous(
+    oos_nw_t, _, oos_nw_reason = _safe_nw_contiguous(
         (oos_raw_full * sign_mul).to_numpy(dtype=np.float64), cfg.nw_lags
     )
     if direction == 0:
@@ -374,6 +378,8 @@ def evaluate_factor_robustness(
         disc_nw_p=disc_nw_p,
         nw_reason=nw_reason,
         direction_reason=dir_reason,
+        oos_n_obs=int(len(oos_raw)),
+        oos_nw_reason=oos_nw_reason,
     )
 
 
@@ -457,6 +463,14 @@ def apply_screening_gates(
             reasons.append("LOW_NW_T")
         if not math.isfinite(float(row.fdr_q)) or float(row.fdr_q) > cfg.fdr_alpha:
             reasons.append("FDR_FAIL")
+        oos_n_val = getattr(row, "oos_n_obs", None)
+        if oos_n_val is not None and (
+            not math.isfinite(float(oos_n_val))
+            or int(oos_n_val) < cfg.min_oos_obs
+        ):
+            reasons.append("INSUFFICIENT_OOS")
+        if getattr(row, "oos_nw_reason", None) == "IC_GAP":
+            reasons.append("OOS_IC_GAP")
         if not bool(row.split_sign_consistent):
             reasons.append("SPLIT_SIGN_FLIP")
         else:
@@ -523,7 +537,7 @@ def cluster_and_deduplicate(
     min_periods: int = 200,
 ) -> pd.DataFrame:
     """Greedy IC-series clustering delegating to ``orthogonality.cluster_deduplicate(mode='ic_series')``."""
-    ic_matrix = validate_and_sort_time_series(ic_matrix, "ic_matrix")
+    ic_matrix = validate_and_sort_time_series(ic_matrix, "ic_matrix", allow_inf=True)
     corr_threshold = validate_float(
         corr_threshold, "corr_threshold", min_exclusive=0.0, max_inclusive=1.0
     )

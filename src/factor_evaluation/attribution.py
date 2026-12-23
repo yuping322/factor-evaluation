@@ -98,7 +98,7 @@ def pure_factor_returns(
     ridge = validate_float(ridge, "ridge", min_value=0.0)
     periods_per_year = validate_int(periods_per_year, "periods_per_year", min_value=1)
     min_cross_section = validate_int(min_cross_section, "min_cross_section", min_value=2)
-    factor = validate_and_sort_time_series(factor, "factor")
+    factor = validate_and_sort_time_series(factor, "factor", allow_inf=True)
     forward_returns = validate_and_sort_time_series(forward_returns, "forward_returns")
     style_exposures = style_exposures or {}
     style_names = list(style_exposures.keys())
@@ -192,16 +192,18 @@ def pure_factor_returns(
         x_full = np.column_stack(cols)
         xw = x_full * sqrt_w[:, None]
 
-        # Detect factor collinearity with intercept + styles when ridge == 0 (unidentifiable slope)
+        # Unconditionally detect factor collinearity with intercept + styles (even when ridge > 0,
+        # otherwise Ridge splits the style return 50/50 with a pure style proxy).
+        if k_styles > 0:
+            x_ctrl = np.column_stack([xw[:, 0], xw[:, 2:]])
+            ctrl_coef = np.linalg.lstsq(x_ctrl, xw[:, 1], rcond=None)[0]
+            f_resid = xw[:, 1] - x_ctrl @ ctrl_coef
+            f_norm = float(np.linalg.norm(xw[:, 1]))
+            if f_norm <= 1e-12 or float(np.linalg.norm(f_resid)) / f_norm <= 1e-8:
+                # Target factor is spanned by style controls; pure slope is unidentifiable.
+                continue
+
         if ridge == 0.0:
-            if k_styles > 0:
-                x_ctrl = np.column_stack([xw[:, 0], xw[:, 2:]])
-                ctrl_coef = np.linalg.lstsq(x_ctrl, xw[:, 1], rcond=None)[0]
-                f_resid = xw[:, 1] - x_ctrl @ ctrl_coef
-                f_norm = float(np.linalg.norm(xw[:, 1]))
-                if f_norm <= 1e-12 or float(np.linalg.norm(f_resid)) / f_norm <= 1e-8:
-                    # Target factor is spanned by style controls; pure slope is unidentifiable.
-                    continue
             if int(np.linalg.matrix_rank(xw)) < n_cols:
                 continue
             beta = np.linalg.lstsq(xw, yw, rcond=None)[0]
@@ -337,8 +339,22 @@ def factor_crowding_metrics(
         vals = f_arr[t, idx]
         q_hi = float(np.quantile(vals, 1.0 - top_quantile))
         q_lo = float(np.quantile(vals, top_quantile))
-        top_idx = idx[vals >= q_hi]
-        bot_idx = idx[vals <= q_lo]
+        if q_hi > q_lo:
+            top_idx = idx[vals >= q_hi]
+            bot_idx = idx[vals <= q_lo]
+        else:
+            # Massive tie spans both quantile cutoffs: enforce strictly disjoint tails.
+            top_cand = idx[vals > q_hi]
+            bot_cand = idx[vals <= q_lo]
+            if top_cand.size >= 3 and bot_cand.size >= 3:
+                top_idx, bot_idx = top_cand, bot_cand
+            else:
+                top_cand2 = idx[vals >= q_hi]
+                bot_cand2 = idx[vals < q_lo]
+                if top_cand2.size >= 3 and bot_cand2.size >= 3:
+                    top_idx, bot_idx = top_cand2, bot_cand2
+                else:
+                    continue
 
         if act_arr is not None and top_idx.size >= 3 and bot_idx.size >= 3:
             a_top = act_arr[t, top_idx]

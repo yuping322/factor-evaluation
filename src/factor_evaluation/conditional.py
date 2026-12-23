@@ -47,6 +47,7 @@ class ConditionalRegimeConfig:
     hac_lags: int = 5
     random_seed: int = 20261221
     annualization_factor: float = 252.0
+    horizon: int = 1
 
     def __post_init__(self) -> None:
         self.validate()
@@ -77,6 +78,7 @@ class ConditionalRegimeConfig:
         validate_int(self.hac_lags, "hac_lags", min_value=0)
         validate_int(self.random_seed, "random_seed", min_value=0)
         validate_float(self.annualization_factor, "annualization_factor", min_exclusive=0.0)
+        validate_int(self.horizon, "horizon", min_value=1)
 
 
 @dataclass(frozen=True, slots=True)
@@ -331,10 +333,18 @@ def evaluate_conditional_regime(
         & (reg_aligned != "NONE")
         & (reg_aligned != "<NA>")
     )
+    eff_ann = float(cfg.annualization_factor) / float(cfg.horizon)
     ic_arr = ic_aligned[valid_mask]
     reg_arr = reg_aligned[valid_mask]
 
     target_set = set(targets)
+    active_cal = np.array(
+        [
+            bool(reg_notna_aligned[i]) and (reg_aligned[i] in target_set)
+            for i in range(len(reg_aligned))
+        ],
+        dtype=bool,
+    )
     active_mask = np.array([r in target_set for r in reg_arr], dtype=bool)
     off_mask = ~active_mask
 
@@ -342,25 +352,26 @@ def evaluate_conditional_regime(
     icir_by_regime: dict[str, float] = {}
     for label in sorted(set(reg_arr.tolist())):
         lbl_mask = reg_arr == label
-        icir_by_regime[str(label)] = _annualized_icir(ic_arr[lbl_mask], cfg.annualization_factor)
+        icir_by_regime[str(label)] = _annualized_icir(ic_arr[lbl_mask], eff_ann)
 
     # C1: Target OOS ICIR
-    target_icir = _annualized_icir(ic_arr[active_mask], cfg.annualization_factor)
+    target_icir = _annualized_icir(ic_arr[active_mask], eff_ann)
     c1_pass = math.isfinite(target_icir) and target_icir >= cfg.target_icir_min
 
-    # C2: HAC interaction t-stat
-    beta_diff, t_stat = _newey_west_interaction_tstat(ic_arr, active_mask, max_lags=cfg.hac_lags)
+    # C2: HAC interaction t-stat (enforce >= horizon - 1 lags for overlapping multi-day IC)
+    eff_hac_lags = max(int(cfg.hac_lags), int(cfg.horizon) - 1)
+    beta_diff, t_stat = _newey_west_interaction_tstat(ic_arr, active_mask, max_lags=eff_hac_lags)
     c2_pass = math.isfinite(t_stat) and t_stat >= cfg.interaction_tstat_min
 
-    # C3: Sample breadth + distinct episodes + Leave-One-Episode-Out (LOEO)
+    # C3: Sample breadth + distinct episodes on calendar grid + Leave-One-Episode-Out (LOEO)
     active_days = int(np.sum(active_mask))
-    episodes = _segment_episodes(active_mask, min_gap=cfg.min_episode_gap_days)
-    n_episodes = len(episodes)
+    cal_episodes = _segment_episodes(active_cal & valid_mask, min_gap=cfg.min_episode_gap_days)
+    n_episodes = len(cal_episodes)
     loeo_icirs: list[float] = []
     if n_episodes >= 2:
         for drop_i in range(n_episodes):
-            keep_idx = np.concatenate([ep for j, ep in enumerate(episodes) if j != drop_i])
-            loeo_icirs.append(_annualized_icir(ic_arr[keep_idx], cfg.annualization_factor))
+            keep_idx = np.concatenate([ep for j, ep in enumerate(cal_episodes) if j != drop_i])
+            loeo_icirs.append(_annualized_icir(ic_aligned[keep_idx], eff_ann))
         loeo_min = (
             float(min(loeo_icirs))
             if loeo_icirs and all(math.isfinite(x) for x in loeo_icirs)
@@ -394,12 +405,24 @@ def evaluate_conditional_regime(
         and off_floor_ic >= cfg.off_regime_floor_ic_min
     )
 
-    # C5: +5d lag stress test (delay regime mask by lag_stress_days)
+    # C5: +lag_stress_days lag stress test on UNCOMPRESSED calendar grid (so masking
+    # post-regime transition days as NaN cannot bypass lag stress).
     lag = max(1, int(cfg.lag_stress_days))
-    if active_mask.size > lag:
-        lagged_mask = np.zeros_like(active_mask)
-        lagged_mask[lag:] = active_mask[:-lag]
-        lag5_icir = _annualized_icir(ic_arr[lagged_mask], cfg.annualization_factor)
+    if active_cal.size > lag:
+        lagged_cal = np.zeros_like(active_cal)
+        lagged_cal[lag:] = active_cal[:-lag]
+        lag_vals = ic_aligned[lagged_cal]
+        n_lag_tot = int(lag_vals.size)
+        n_lag_fin = int(np.isfinite(lag_vals).sum())
+        trans_mask = lagged_cal & (~active_cal)
+        n_trans = int(trans_mask.sum())
+        trans_fin_ok = True
+        if n_trans > 0:
+            trans_fin_ok = (int(np.isfinite(ic_aligned[trans_mask]).sum()) / float(n_trans)) >= 0.75
+        if n_lag_tot >= 2 and trans_fin_ok and (n_lag_fin / float(n_lag_tot)) >= 0.90:
+            lag5_icir = _annualized_icir(np.where(np.isfinite(lag_vals), lag_vals, 0.0), eff_ann)
+        else:
+            lag5_icir = float("nan")
     else:
         lag5_icir = float("nan")
     retention_floor = (
@@ -423,7 +446,7 @@ def evaluate_conditional_regime(
         n_trials=cfg.permutation_trials,
         block_size=cfg.permutation_block_size,
         seed=cfg.random_seed,
-        ann_factor=cfg.annualization_factor,
+        ann_factor=eff_ann,
     )
     c6_pass = math.isfinite(perm_p) and perm_p < cfg.permutation_pvalue_max
 

@@ -159,8 +159,12 @@ def compare_slices(
         )
 
     # Welch two-sample test for disjoint regime slices (Welch-Satterthwaite Student-t df)
-    xa = ic_a.dropna().to_numpy(dtype=np.float64)
-    xb = ic_b.dropna().to_numpy(dtype=np.float64)
+    arr_a_full = ic_a.to_numpy(dtype=np.float64, copy=False)
+    arr_b_full = ic_b.to_numpy(dtype=np.float64, copy=False)
+    mask_a = ~np.isnan(arr_a_full)
+    mask_b = ~np.isnan(arr_b_full)
+    xa = arr_a_full[mask_a]
+    xb = arr_b_full[mask_b]
     n_min = int(min(xa.size, xb.size))
     if xa.size < v_min or xb.size < v_min:
         return SliceComparisonResult(
@@ -174,8 +178,47 @@ def compare_slices(
             reason="INSUFFICIENT_SLICE_DATES",
         )
     mean_diff = float(xa.mean() - xb.mean())
-    va = float(xa.var(ddof=1)) / xa.size
-    vb = float(xb.var(ddof=1)) / xb.size
+    if v_lags > 0:
+        if _has_internal_gap(mask_a) or _has_internal_gap(mask_b):
+            return SliceComparisonResult(
+                slice_a=slice_a,
+                slice_b=slice_b,
+                mode="welch",
+                n_obs=n_min,
+                mean_diff=mean_diff,
+                t_stat=math.nan,
+                p_value=math.nan,
+                reason="IC_GAP",
+            )
+        if xa.size <= v_lags + 1 or xb.size <= v_lags + 1:
+            return SliceComparisonResult(
+                slice_a=slice_a,
+                slice_b=slice_b,
+                mode="welch",
+                n_obs=n_min,
+                mean_diff=mean_diff,
+                t_stat=math.nan,
+                p_value=math.nan,
+                reason="LAGS_TOO_LONG",
+            )
+        lrv_a = _newey_west_variance(xa, v_lags)
+        lrv_b = _newey_west_variance(xb, v_lags)
+        if not (math.isfinite(lrv_a) and math.isfinite(lrv_b) and lrv_a >= 0.0 and lrv_b >= 0.0):
+            return SliceComparisonResult(
+                slice_a=slice_a,
+                slice_b=slice_b,
+                mode="welch",
+                n_obs=n_min,
+                mean_diff=mean_diff,
+                t_stat=math.nan,
+                p_value=math.nan,
+                reason="INVALID_VARIANCE",
+            )
+        va = lrv_a / float(xa.size)
+        vb = lrv_b / float(xb.size)
+    else:
+        va = float(xa.var(ddof=1)) / xa.size
+        vb = float(xb.var(ddof=1)) / xb.size
     var_sum = va + vb
     se = math.sqrt(var_sum)
     if se <= 1e-15:

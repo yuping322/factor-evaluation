@@ -120,9 +120,31 @@ def summarize_portfolios(
                 ir_reason_col[g_idx] = "INSOLVENT"
                 continue
 
+            term_mask = reasons.eq("TERMINATED").fillna(False).to_numpy(dtype=bool)
+            if np.any(term_mask):
+                term_pos = int(np.flatnonzero(term_mask)[0])
+                n_obs = max(0, term_pos)
+                n_periods_col[g_idx] = n_obs
+                if n_obs > 0:
+                    start_held = gdf["n_held"].iloc[:n_obs]
+                    cash_periods_col[g_idx] = int((start_held == 0).sum())
+                path_reason_col[g_idx] = "TERMINATED"
+                annual_reason_col[g_idx] = "TERMINATED"
+                sharpe_reason_col[g_idx] = "TERMINATED"
+                relative_reason_col[g_idx] = "TERMINATED"
+                ir_reason_col[g_idx] = "TERMINATED"
+                continue
+
             # Complete path: n holding periods across n + 1 rows (e_0 .. D)
             n_obs = len(gdf) - 1
-            n_periods_col[g_idx] = n_obs
+            n_periods_col[g_idx] = max(0, n_obs)
+            if n_obs <= 0:
+                path_reason_col[g_idx] = "TOO_FEW_PERIODS"
+                annual_reason_col[g_idx] = "TOO_FEW_PERIODS"
+                sharpe_reason_col[g_idx] = "TOO_FEW_PERIODS"
+                relative_reason_col[g_idx] = "TOO_FEW_PERIODS"
+                ir_reason_col[g_idx] = "TOO_FEW_PERIODS"
+                continue
             cash_periods_col[g_idx] = int((gdf["n_held"].iloc[:-1] == 0).sum())
 
             net_nav_arr = gdf["net_nav"].to_numpy(dtype=np.float64, copy=False)

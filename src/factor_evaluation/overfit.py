@@ -454,7 +454,9 @@ def block_bootstrap_stress(
 
     ret_sorted = validate_and_sort_time_series(returns, "returns")
     raw = ret_sorted.to_numpy(dtype=np.float64, copy=False)
-    arr = raw[np.isfinite(raw)]
+    if np.isinf(raw).any():
+        raise ValueError("Parameter 'returns' must not contain infinite values.")
+    arr = raw[~np.isnan(raw)]
     n = arr.size
     if n < block_length + 1:
         raise ValueError(f"returns length ({n}) must exceed block_length ({block_length})")
@@ -576,7 +578,9 @@ def deflated_sharpe_ratio(
     arr = raw_arr.astype(np.float64)
     if arr.ndim != 1:
         raise ValueError("returns must be a 1D Series or array")
-    arr = arr[np.isfinite(arr)]
+    if np.isinf(arr).any():
+        raise ValueError("Parameter 'returns' must not contain infinite values.")
+    arr = arr[~np.isnan(arr)]
     n = int(arr.size)
     if n < 10:
         raise ValueError("returns must contain at least 10 finite observations")

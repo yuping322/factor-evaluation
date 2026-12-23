@@ -83,7 +83,7 @@ def _align_factor_dict(
 
     validated_factors: dict[str, pd.DataFrame] = {}
     for name, df in factors.items():
-        vdf = validate_and_sort_time_series(df, f"factors[{name!r}]")
+        vdf = validate_and_sort_time_series(df, f"factors[{name!r}]", allow_inf=True)
         assert isinstance(vdf, pd.DataFrame)
         validated_factors[name] = vdf
     factors = validated_factors
@@ -367,16 +367,29 @@ def orthogonalize_factors(
         else:
             # Sequential Gram-Schmidt with intercept already removed (columns zero-mean)
             z_orth = np.zeros_like(z)
+            col_valid = np.ones(k, dtype=bool)
             for i in range(k):
                 v = z[:, i].copy()
+                v_orig_norm = float(np.linalg.norm(v))
+                if v_orig_norm <= 1e-12:
+                    col_valid[i] = False
+                    continue
                 for prev in range(i):
+                    if not col_valid[prev]:
+                        continue
                     u = z_orth[:, prev]
                     denom = float(np.dot(u, u))
                     if denom > 1e-12:
                         v = v - (float(np.dot(v, u)) / denom) * u
+                if float(np.linalg.norm(v)) <= 1e-10 * max(1.0, v_orig_norm):
+                    # Collinear / rank-deficient residual: prevent float64 roundoff amplification.
+                    col_valid[i] = False
+                    continue
                 z_orth[:, i] = _standardize_row(v)
 
         for i in range(k):
+            if method == "sequential" and not col_valid[i]:
+                continue
             out_cube[i, t, joint_mask] = _standardize_row(z_orth[:, i])
 
     out_factors = {

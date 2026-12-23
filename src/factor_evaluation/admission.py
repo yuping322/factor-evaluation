@@ -21,7 +21,7 @@ import numpy as np
 import pandas as pd
 
 from factor_evaluation._groups import average_rank_times_two
-from factor_evaluation._math import student_t_two_sided_pvalue
+from factor_evaluation._math import norm_ppf, student_t_two_sided_pvalue
 from factor_evaluation._validate import (
     descending_score_key,
     validate_and_reindex_eligible,
@@ -324,10 +324,14 @@ def evaluate_factor_lifecycle(
     min_ic = validate_float(min_ic, "min_ic")
     min_ir = validate_float(min_ir, "min_ir")
 
-    ic_sorted = validate_and_sort_time_series(ic_series, "ic_series")
+    ic_sorted = validate_and_sort_time_series(ic_series, "ic_series", allow_inf=True)
     if settle_lag > 0:
         ic_sorted = ic_sorted.shift(settle_lag)
-    clean = ic_sorted.astype(np.float64).replace([np.inf, -np.inf], np.nan).dropna()
+        post_settle = ic_sorted.iloc[settle_lag:]
+    else:
+        post_settle = ic_sorted
+    post_settle_num = post_settle.astype(np.float64).replace([np.inf, -np.inf], np.nan)
+    clean = post_settle_num.dropna()
     if len(clean) == 0:
         empty_hist = pd.Series(dtype=object, name="lifecycle_state")
         return LifecycleStatusResult(
@@ -407,8 +411,22 @@ def evaluate_factor_lifecycle(
     last_ir24_raw = float(roll24_ir.iloc[-1])
     last_ir24 = last_ir24_raw if not math.isnan(last_ir24_raw) else last_ir12
 
+    final_state: FactorLifecycleState = states[-1]
+    # Anti-NaN-compression dead-tail check on the uncompressed post-settle calendar:
+    # if a factor stops emitting valid ICs for months, dropna() must not keep it ACTIVE.
+    n_cal = len(post_settle_num)
+    w6 = max(1, (watchlist_months // 2) * periods_per_month)
+    if n_cal >= w6:
+        valid_6m = float(post_settle_num.iloc[-w6:].notna().mean())
+        if valid_6m < 0.25:
+            final_state = "RETIRED"
+    if n_cal >= w12 and final_state == "ACTIVE":
+        valid_12m = float(post_settle_num.iloc[-w12:].notna().mean())
+        if valid_12m < 0.50:
+            final_state = "DORMANT"
+
     return LifecycleStatusResult(
-        current_state=states[-1],
+        current_state=final_state,
         state_history=hist,
         trailing_12m_ic=last_m12,
         trailing_12m_ir=last_ir12,
@@ -490,6 +508,80 @@ def _max_pairwise_spearman_corr(
     return max_corr
 
 
+def _rank_gaussian_1d(values: np.ndarray) -> np.ndarray:
+    """Map a 1D finite array to van der Waerden normal scores (outlier-immune, tie-invariant)."""
+    n = values.size
+    if n == 0:
+        return np.empty(0, dtype=np.float64)
+    r2 = average_rank_times_two(values).astype(np.float64)
+    # u = (average_rank - 0.5) / n = (r2 - 1.0) / (2 * n), strictly inside (0, 1)
+    u = np.clip((r2 - 1.0) / (2.0 * float(n)), 1e-12, 1.0 - 1e-12)
+    return np.array([norm_ppf(float(ui)) for ui in u], dtype=np.float64)
+
+
+def _max_library_r2(
+    candidate: pd.DataFrame,
+    library: Mapping[str, pd.DataFrame],
+    eligible: pd.DataFrame,
+    *,
+    min_cross_section: int = 10,
+    min_overlap_dates: int = 0,
+) -> float:
+    """Compute time-averaged cross-sectional multivariate R^2 of candidate against full library.
+
+    Catches linear-combination clones (e.g. 0.58*B1 + 0.58*B2 + 0.58*B3) whose
+    pairwise correlations stay below max_library_corr while multivariate R^2 -> 1.0.
+    """
+    lib_list = list(library.values())
+    k = len(lib_list)
+    if k < 2:
+        return 0.0
+
+    c_dates = candidate.index.intersection(eligible.index)
+    c_assets = candidate.columns.intersection(eligible.columns)
+    for lib_df in lib_list:
+        c_dates = c_dates.intersection(lib_df.index)
+        c_assets = c_assets.intersection(lib_df.columns)
+    c_dates = c_dates.sort_values()
+    if len(c_dates) == 0 or len(c_assets) == 0:
+        return 1.0 if min_overlap_dates > 0 else 0.0
+
+    cand_arr = candidate.reindex(index=c_dates, columns=c_assets).to_numpy(dtype=np.float64, copy=False)
+    e_arr = validate_and_reindex_eligible(eligible, c_dates, c_assets, "eligible")
+    lib_arrs = [
+        lib_df.reindex(index=c_dates, columns=c_assets).to_numpy(dtype=np.float64, copy=False)
+        for lib_df in lib_list
+    ]
+
+    r2_vals: list[float] = []
+    for t in range(len(c_dates)):
+        valid = e_arr[t] & np.isfinite(cand_arr[t])
+        for la in lib_arrs:
+            valid &= np.isfinite(la[t])
+        idx = np.flatnonzero(valid)
+        n = idx.size
+        if n < max(min_cross_section, k + 2):
+            continue
+        y = _rank_gaussian_1d(cand_arr[t, idx])
+        y = y - float(y.mean())
+        ss_tot = float(np.dot(y, y))
+        if ss_tot <= 1e-12:
+            continue
+        X = np.column_stack([_rank_gaussian_1d(la[t, idx]) for la in lib_arrs])
+        X = X - X.mean(axis=0, keepdims=True)
+        coef, _, _, _ = np.linalg.lstsq(X, y, rcond=None)
+        resid = y - X @ coef
+        ss_res = float(np.dot(resid, resid))
+        r2_t = max(0.0, min(1.0, 1.0 - ss_res / ss_tot))
+        r2_vals.append(r2_t)
+
+    if len(r2_vals) < min_overlap_dates:
+        return 1.0
+    if not r2_vals:
+        return 0.0
+    return float(np.mean(r2_vals))
+
+
 def _phase_averaged_non_overlapping_stats_full(
     daily_ic: pd.Series,
     horizon: int,
@@ -528,7 +620,8 @@ def _phase_averaged_non_overlapping_stats_full(
 
     n_phases = min(horizon, n_total)
     for phase in range(n_phases):
-        sub = aligned_ic.iloc[phase::horizon].dropna()
+        sub_raw = aligned_ic.iloc[phase::horizon]
+        sub = sub_raw.dropna()
         m = len(sub)
         if m < 4:
             continue
@@ -546,18 +639,53 @@ def _phase_averaged_non_overlapping_stats_full(
         else:
             icir_p = 0.0
             t_p = 0.0
-        mid = m // 2
+        # Split on calendar positions (not compressed dropna positions) so dead H2/H1
+        # periods cannot be hidden by dropping constant/NaN dates.
+        m_cal = len(sub_raw)
+        mid_cal = m_cal // 2
+        h1_raw = sub_raw.iloc[:mid_cal]
+        h2_raw = sub_raw.iloc[mid_cal:]
+        h1_valid = int(h1_raw.notna().sum())
+        h2_valid = int(h2_raw.notna().sum())
+        if calendar_index is not None:
+            min_h1 = max(1, int(math.ceil(0.25 * len(h1_raw)))) if len(h1_raw) > 0 else 1
+            min_h2 = max(1, int(math.ceil(0.25 * len(h2_raw)))) if len(h2_raw) > 0 else 1
+            h1_val = float(h1_raw.fillna(0.0).mean()) if h1_valid >= min_h1 else 0.0
+            h2_val = float(h2_raw.fillna(0.0).mean()) if h2_valid >= min_h2 else 0.0
+        else:
+            h1_val = float(h1_raw.dropna().mean()) if h1_valid > 0 else 0.0
+            h2_val = float(h2_raw.dropna().mean()) if h2_valid > 0 else 0.0
         icirs.append(icir_p)
-        h1s.append(float(sub.iloc[:mid].mean()))
-        h2s.append(float(sub.iloc[mid:].mean()))
+        h1s.append(h1_val)
+        h2s.append(h2_val)
         tstats.append(t_p)
         ns.append(m)
-        if m >= 6:
-            arr_sub = sub.to_numpy(dtype=np.float64, copy=False)
-            splits = np.array_split(arr_sub, 3)
-            seg0s.append(float(np.mean(splits[0])))
-            seg1s.append(float(np.mean(splits[1])))
-            seg2s.append(float(np.mean(splits[2])))
+        if m >= 6 and m_cal >= 6:
+            raw_arr = sub_raw.to_numpy(dtype=np.float64, copy=False)
+            cal_splits = np.array_split(raw_arr, 3)
+            if calendar_index is not None:
+                s_vals = []
+                for sp in cal_splits:
+                    if sp.size == 0:
+                        s_vals.append(0.0)
+                    else:
+                        fin = np.isfinite(sp)
+                        min_sp = max(1, int(math.ceil(0.25 * sp.size)))
+                        s_vals.append(
+                            float(np.mean(np.where(fin, sp, 0.0)))
+                            if int(fin.sum()) >= min_sp
+                            else 0.0
+                        )
+                seg0s.append(s_vals[0])
+                seg1s.append(s_vals[1])
+                seg2s.append(s_vals[2])
+            else:
+                s0 = cal_splits[0][np.isfinite(cal_splits[0])]
+                s1 = cal_splits[1][np.isfinite(cal_splits[1])]
+                s2 = cal_splits[2][np.isfinite(cal_splits[2])]
+                seg0s.append(float(np.mean(s0)) if s0.size > 0 else 0.0)
+                seg1s.append(float(np.mean(s1)) if s1.size > 0 else 0.0)
+                seg2s.append(float(np.mean(s2)) if s2.size > 0 else 0.0)
 
     if not icirs:
         return 0.0, 0.0, 0.0, 0.0, 1.0, 0, ()
@@ -711,6 +839,8 @@ def _neutralize_for_gate7(
     style_controls: Mapping[str, pd.DataFrame] | None = None,
     industry: pd.DataFrame | None = None,
     min_cross_section: int = 10,
+    robust_rank: bool = True,
+    include_nonlinear_styles: bool = True,
 ) -> pd.DataFrame:
     """Cross-sectional OLS neutralization via Frisch-Waugh-Lovell (FWL) projection.
 
@@ -737,7 +867,6 @@ def _neutralize_for_gate7(
 
     out = np.full_like(f_arr, np.nan)
     n_t = f_arr.shape[0]
-    k = len(style_arrs)
 
     for t in range(n_t):
         valid = e_arr[t] & np.isfinite(f_arr[t])
@@ -751,33 +880,72 @@ def _neutralize_for_gate7(
         if n < min_cross_section:
             continue
 
-        y = f_arr[t, idx].astype(np.float64, copy=True)
-        X = np.column_stack([sa[t, idx] for sa in style_arrs]) if k > 0 else None
+        if robust_rank:
+            y = _rank_gaussian_1d(f_arr[t, idx])
+        else:
+            y = f_arr[t, idx].astype(np.float64, copy=True)
+        y_orig_sd = float(np.std(y, ddof=0))
+        if not math.isfinite(y_orig_sd) or y_orig_sd <= 1e-12:
+            continue
+
+        x_cols: list[np.ndarray] = []
+        base_z_styles: list[np.ndarray] = []
+        for sa in style_arrs:
+            sc = _rank_gaussian_1d(sa[t, idx]) if robust_rank else sa[t, idx].astype(np.float64, copy=True)
+            x_cols.append(sc)
+            if robust_rank:
+                base_z_styles.append(sc)
+            else:
+                sc_sd = float(np.std(sc, ddof=0))
+                if sc_sd > 1e-12:
+                    base_z_styles.append((sc - float(np.mean(sc))) / sc_sd)
+            if include_nonlinear_styles:
+                if robust_rank:
+                    # Hermite H_2(z) = z^2 - 1 + RankGauss(|z|) annihilate symmetric unimodal style shells
+                    x_cols.append(sc * sc - 1.0)
+                    x_cols.append(_rank_gaussian_1d(np.abs(sc)))
+                else:
+                    sc_sd = float(np.std(sc, ddof=0))
+                    if sc_sd > 1e-12:
+                        sc_z = (sc - float(np.mean(sc))) / sc_sd
+                        x_cols.append(sc_z * sc_z - 1.0)
+        if include_nonlinear_styles and 2 <= len(base_z_styles) <= 6:
+            n_pairs = len(base_z_styles) * (len(base_z_styles) - 1) // 2
+            if n >= min_cross_section + len(x_cols) + n_pairs + 2:
+                for i_s in range(len(base_z_styles)):
+                    for j_s in range(i_s + 1, len(base_z_styles)):
+                        x_cols.append(base_z_styles[i_s] * base_z_styles[j_s])
+        X = np.column_stack(x_cols) if x_cols else None
+        k_eff = X.shape[1] if X is not None else 0
 
         if ind_arr is not None:
             cats, inv = np.unique(ind_row[idx].astype(str), return_inverse=True)
             n_g = cats.size
-            if n <= n_g + k:
+            if n <= n_g + k_eff:
                 continue
             counts = np.bincount(inv, minlength=n_g).astype(np.float64)
             y -= (np.bincount(inv, weights=y, minlength=n_g) / counts)[inv]
             if X is not None:
                 X = X.copy()
-                for c in range(k):
+                for c in range(k_eff):
                     xc_mean = np.bincount(inv, weights=X[:, c], minlength=n_g) / counts
                     X[:, c] -= xc_mean[inv]
         else:
-            if n <= 1 + k:
+            if n <= 1 + k_eff:
                 continue
             y -= y.mean()
             if X is not None:
                 X = X - X.mean(axis=0, keepdims=True)
 
-        if X is not None and k > 0:
+        if X is not None and k_eff > 0:
             coef, _, _, _ = np.linalg.lstsq(X, y, rcond=None)
             resid = y - X @ coef
         else:
             resid = y
+        # Guard against float64 roundoff amplification when factor is collinear with controls.
+        resid_sd = float(np.std(resid, ddof=0))
+        if not math.isfinite(resid_sd) or resid_sd <= 1e-10 * max(1.0, y_orig_sd):
+            continue
         out[t, idx] = resid
 
     return pd.DataFrame(out, index=dates, columns=assets)
@@ -826,7 +994,18 @@ def _evaluate_long_only_gate(
 
     if benchmark_returns is not None:
         bench_sorted = validate_and_sort_time_series(benchmark_returns, "benchmark_returns")
-        bench = bench_sorted.reindex(valid_dates).astype(np.float64).fillna(0.0)
+        bench_reindexed = bench_sorted.reindex(valid_dates).astype(np.float64)
+        finite_overlap = (
+            float(np.isfinite(bench_reindexed.to_numpy(dtype=np.float64, copy=False)).mean())
+            if len(valid_dates) > 0
+            else 0.0
+        )
+        if finite_overlap < 0.50:
+            raise ValueError(
+                f"Parameter 'benchmark_returns' covers only {finite_overlap:.1%} of evaluation dates "
+                "(minimum 50% finite overlap required; check date alignment)."
+            )
+        bench = bench_reindexed.fillna(0.0)
     else:
         bench = r_sub.where(e_sub).mean(axis=1).fillna(0.0)
 
@@ -908,6 +1087,80 @@ def _evaluate_long_only_gate(
     )
 
 
+def _compute_forward_returns_panel(
+    price_panel: pd.DataFrame,
+    *,
+    entry_shift: int,
+    horizon: int,
+) -> pd.DataFrame:
+    """Compute forward returns preserving internal suspensions and permanent <=0 delistings (-1.0)."""
+    close_pos = price_panel.where(price_panel > 0.0)
+    c_entry = close_pos.shift(-entry_shift) if entry_shift > 0 else close_pos
+    c_exit = close_pos.ffill()
+    last_pos_mask = close_pos.notna().iloc[::-1].cummax().iloc[::-1]
+    c_exit = c_exit.where(last_pos_mask)
+    perm_zero_mask = (~last_pos_mask) & price_panel.notna() & (price_panel <= 0.0)
+    has_ever_pos = close_pos.notna().cummax()
+    c_exit = c_exit.mask(perm_zero_mask & has_ever_pos, 0.0)
+    return c_exit.shift(-(entry_shift + horizon)) / c_entry - 1.0
+
+
+def _check_peer_library_dedup(
+    candidate: pd.DataFrame,
+    res: FactorAdmissionResult,
+    peer_lib: Mapping[str, pd.DataFrame],
+    eligible: pd.DataFrame,
+    *,
+    min_cross_section: int,
+    max_library_corr: float,
+    max_library_r2: float | None,
+    use_abs_daily_corr: bool,
+    min_overlap_dates: int,
+) -> FactorAdmissionResult:
+    """Enforce both pairwise Spearman and multi-factor R^2 dedup on GATE_ONLY / ENTRY_OVERLAY peers."""
+    if not peer_lib:
+        return res
+    peer_route = res.route
+    peer_max_corr = _max_pairwise_spearman_corr(
+        candidate,
+        peer_lib,
+        eligible,
+        min_cross_section=min_cross_section,
+        use_abs_daily=use_abs_daily_corr,
+        min_overlap_dates=min_overlap_dates,
+    )
+    peer_r2 = 0.0
+    if max_library_r2 is not None and len(peer_lib) >= 2:
+        peer_r2 = _max_library_r2(
+            candidate,
+            peer_lib,
+            eligible,
+            min_cross_section=min_cross_section,
+            min_overlap_dates=min_overlap_dates,
+        )
+    corr_dup = peer_max_corr >= max_library_corr
+    r2_dup = max_library_r2 is not None and len(peer_lib) >= 2 and peer_r2 >= max_library_r2
+    if corr_dup or r2_dup:
+        detail_parts = [f"max_peer_lib_corr={peer_max_corr:.3f} (<{max_library_corr:.2f})"]
+        if max_library_r2 is not None and len(peer_lib) >= 2:
+            detail_parts.append(f"peer_lib_r2={peer_r2:.3f} (<{max_library_r2:.2f})")
+        dup_gate = AdmissionGateCheck(
+            name="gate4_low_corr_incremental",
+            passed=False,
+            metric_value=max(res.max_library_corr, peer_max_corr),
+            threshold=max_library_corr,
+            detail=f"{', '.join(detail_parts)} (duplicate of admitted {peer_route})",
+        )
+        return replace(
+            res,
+            admitted=False,
+            route="REJECT",
+            gates=_replace_or_append_gate(res.gates, dup_gate),
+            max_library_corr=max(res.max_library_corr, peer_max_corr),
+        )
+    return res
+
+
 def _replace_or_append_gate(
     gates: tuple[AdmissionGateCheck, ...],
     new_gate: AdmissionGateCheck,
@@ -976,6 +1229,17 @@ def audit_factor_admission(
     min_regime_tstat: float = 2.2,
     max_regime_pvalue: float = 0.05,
     max_regime_segment_share: float = 0.75,
+    max_warmup_ratio: float = 0.35,
+    max_pvalue: float | None = 0.05,
+    min_non_overlapping_n: int = 6,
+    max_segment_share: float | None = 0.75,
+    max_library_r2: float | None = 0.70,
+    include_nonlinear_styles: bool = True,
+    min_top_vs_mid_spread: float | None = 0.0,
+    liquidity: pd.DataFrame | None = None,
+    min_liquid_top_active_excess: float | None = 0.0,
+    liquidity_bottom_quantile: float = 0.30,
+    min_liquid_active_retention: float = 0.25,
     precomputed_asset_returns: pd.DataFrame | None = None,
 ) -> FactorAdmissionResult:
     """Run the unified Gate 0-7 hard admission funnel for a candidate factor.
@@ -1058,6 +1322,22 @@ def audit_factor_admission(
     max_regime_segment_share = validate_float(
         max_regime_segment_share, "max_regime_segment_share", min_exclusive=0.0, max_inclusive=1.0
     )
+    max_warmup_ratio = validate_float(
+        max_warmup_ratio, "max_warmup_ratio", min_value=0.0, max_inclusive=1.0
+    )
+    if max_pvalue is not None:
+        max_pvalue = validate_float(max_pvalue, "max_pvalue", min_exclusive=0.0, max_inclusive=1.0)
+    min_non_overlapping_n = validate_int(min_non_overlapping_n, "min_non_overlapping_n", min_value=1)
+    if max_segment_share is not None:
+        max_segment_share = validate_float(
+            max_segment_share, "max_segment_share", min_exclusive=0.0, max_inclusive=1.0
+        )
+    if max_library_r2 is not None:
+        max_library_r2 = validate_float(
+            max_library_r2, "max_library_r2", min_exclusive=0.0, max_inclusive=1.0
+        )
+    if min_top_vs_mid_spread is not None:
+        min_top_vs_mid_spread = validate_float(min_top_vs_mid_spread, "min_top_vs_mid_spread")
 
     validate_wide_frame_axes(factor, "factor")
     if execution_price is not None:
@@ -1069,6 +1349,19 @@ def audit_factor_admission(
         for sc_name, sc_df in style_controls.items():
             validate_wide_frame_axes(sc_df, f"style_controls[{sc_name!r}]")
             validate_numeric_frame(sc_df, f"style_controls[{sc_name!r}]")
+    if liquidity is not None:
+        validate_wide_frame_axes(liquidity, "liquidity")
+        validate_numeric_frame(liquidity, "liquidity")
+    if min_liquid_top_active_excess is not None:
+        min_liquid_top_active_excess = validate_float(
+            min_liquid_top_active_excess, "min_liquid_top_active_excess"
+        )
+    liquidity_bottom_quantile = validate_float(
+        liquidity_bottom_quantile, "liquidity_bottom_quantile", min_value=0.0, max_inclusive=0.50
+    )
+    min_liquid_active_retention = validate_float(
+        min_liquid_active_retention, "min_liquid_active_retention", min_value=0.0, max_inclusive=1.0
+    )
     if industry is not None:
         validate_wide_frame_axes(industry, "industry")
     validate_wide_frame_axes(close, "close")
@@ -1138,6 +1431,10 @@ def audit_factor_admission(
     c_exit_full = close_pos_full.ffill()
     last_pos_mask = close_pos_full.notna().iloc[::-1].cummax().iloc[::-1]
     c_exit_full = c_exit_full.where(last_pos_mask)
+    # Preserve permanent <= 0.0 terminal delistings as 0.0 exit price (-100% return) instead of NaN.
+    perm_zero_mask = (~last_pos_mask) & px_for_ret.notna() & (px_for_ret <= 0.0)
+    has_ever_pos = close_pos_full.notna().cummax()
+    c_exit_full = c_exit_full.mask(perm_zero_mask & has_ever_pos, 0.0)
     fwd_primary_full = c_exit_full.shift(-(entry_shift + primary_horizon)) / c_entry_full - 1.0
     daily_ret_1d_full = c_exit_full.shift(-(entry_shift + 1)) / c_entry_full - 1.0
     short_h = min(horizons)
@@ -1163,39 +1460,73 @@ def audit_factor_admission(
     f_al = factor.reindex(index=common_dates, columns=common_assets).where(e_al)
     c_al = close.reindex(index=common_dates, columns=common_assets)
 
-    # Trim leading rolling-warmup dates before the factor's first valid cross-section.
+    # Trim leading rolling-warmup dates (capped by max_warmup_ratio so a factor cannot
+    # cherry-pick only the last 100 days of a multi-year sample).
     valid_per_day = (e_al & f_al.notna()).sum(axis=1)
     first_valid_mask = valid_per_day >= min_cross_section
     if bool(first_valid_mask.any()):
         first_valid_pos = int(np.flatnonzero(first_valid_mask.to_numpy())[0])
-        if first_valid_pos > 0:
-            f_al = f_al.iloc[first_valid_pos:]
-            c_al = c_al.iloc[first_valid_pos:]
-            e_al = e_al.iloc[first_valid_pos:]
+        max_trim = int(math.floor(len(common_dates) * max_warmup_ratio))
+        trim_pos = min(first_valid_pos, max_trim)
+        if trim_pos > 0:
+            f_al = f_al.iloc[trim_pos:]
+            c_al = c_al.iloc[trim_pos:]
+            e_al = e_al.iloc[trim_pos:]
 
     active_dates = f_al.index
     fwd_primary = fwd_primary_full.reindex(index=active_dates, columns=common_assets)
     fwd_short = fwd_short_full.reindex(index=active_dates, columns=common_assets)
 
-    # Gate 1: Coverage
+    # Apply entry-day tradable mask consistently to Gate 2/3/7 IC evaluation when provided.
+    if tradable is not None:
+        tr_full_arr = validate_and_reindex_eligible(
+            tradable, px_for_ret.index, common_assets, "tradable"
+        )
+        if entry_shift > 0:
+            tr_entry_arr = np.zeros_like(tr_full_arr, dtype=bool)
+            if entry_shift < tr_full_arr.shape[0]:
+                tr_entry_arr[:-entry_shift] = tr_full_arr[entry_shift:]
+        else:
+            tr_entry_arr = tr_full_arr
+        tr_entry_full = pd.DataFrame(
+            tr_entry_arr, index=px_for_ret.index, columns=common_assets, dtype=bool
+        )
+        tr_entry_al = tr_entry_full.reindex(
+            index=active_dates, columns=common_assets, fill_value=False
+        )
+        e_ic = e_al & tr_entry_al
+    else:
+        e_ic = e_al
+
+    # Gate 1: Effective non-constant coverage (constant-0.0 days count as 0.0 coverage)
     sq = signal_quality(f_al, eligible=e_al)
-    mean_cov = float(sq["coverage"].mean()) if "coverage" in sq.columns and len(sq) > 0 else 0.0
+    if "coverage" in sq.columns and len(sq) > 0:
+        eff_cov_series = sq["coverage"].where(sq["n_unique"] >= 2, 0.0)
+        mean_cov = float(eff_cov_series.mean())
+    else:
+        mean_cov = 0.0
     g1_pass = bool(np.isfinite(mean_cov) and mean_cov >= min_coverage)
     g1 = AdmissionGateCheck(
         name="gate1_coverage",
         passed=g1_pass,
         metric_value=mean_cov,
         threshold=min_coverage,
-        detail=f"mean coverage={mean_cov:.3f} (min {min_coverage:.2f})",
+        detail=f"mean effective_coverage={mean_cov:.3f} (min {min_coverage:.2f})",
     )
 
     # Gate 2: Calendar-aligned all-phase non-overlapping Rank ICIR + exact Student-t p-value
-    daily_ic = _daily_rank_ic(f_al, fwd_primary, e_al, min_cross_section=min_cross_section)
+    settle_lag_primary = entry_shift + primary_horizon
+    cal_settled_dates = (
+        active_dates[:-settle_lag_primary]
+        if settle_lag_primary < len(active_dates)
+        else active_dates[:0]
+    )
+    daily_ic = _daily_rank_ic(f_al, fwd_primary, e_ic, min_cross_section=min_cross_section)
     no_icir, first_ic, second_ic, no_tstat, no_pval, no_n, seg_means = (
         _phase_averaged_non_overlapping_stats_full(
             daily_ic,
             primary_horizon,
-            calendar_index=active_dates,
+            calendar_index=cal_settled_dates if len(cal_settled_dates) > 0 else active_dates,
             use_student_t=True,
         )
     )
@@ -1215,7 +1546,27 @@ def audit_factor_admission(
         (first_ic * float(effective_direction) > 0.0)
         and (second_ic * float(effective_direction) > 0.0)
     )
-    g2_pass = bool(signed_no_icir >= min_icir and same_sign and dir_consistent)
+    pval_ok = True if max_pvalue is None else bool(np.isfinite(no_pval) and no_pval <= max_pvalue)
+    n_ok = bool(no_n >= min_non_overlapping_n)
+    seg_g2_ok = True
+    if max_segment_share is not None and len(seg_means) == 3:
+        oriented_segs_g2 = [m * float(effective_direction) for m in seg_means]
+        pos_segs_g2 = sum(1 for s in oriented_segs_g2 if s > 0.0)
+        pos_tot_g2 = sum(max(s, 0.0) for s in oriented_segs_g2)
+        max_sh_g2 = (
+            max(max(s, 0.0) for s in oriented_segs_g2) / pos_tot_g2
+            if pos_tot_g2 > 1e-12
+            else 1.0
+        )
+        seg_g2_ok = bool(pos_segs_g2 >= 2 and max_sh_g2 <= max_segment_share)
+    g2_pass = bool(
+        signed_no_icir >= min_icir
+        and same_sign
+        and dir_consistent
+        and pval_ok
+        and n_ok
+        and seg_g2_ok
+    )
     g2 = AdmissionGateCheck(
         name="gate2_predictive_power",
         passed=g2_pass,
@@ -1235,18 +1586,26 @@ def audit_factor_admission(
     for lag in lag_grid:
         shifted_ret_full = daily_ret_1d_full.shift(-(lag - 1)) if lag > 1 else daily_ret_1d_full
         shifted_ret = shifted_ret_full.reindex(index=active_dates, columns=common_assets)
-        ic_l = _daily_rank_ic(f_al, shifted_ret, e_al, min_cross_section=min_cross_section)
+        ic_l = _daily_rank_ic(f_al, shifted_ret, e_ic, min_cross_section=min_cross_section)
         delayed_ics[lag] = float(ic_l.mean()) if len(ic_l) > 0 else 0.0
 
     hl_days = _compute_robust_half_life(delayed_ics, direction=effective_direction)
 
     # Short-horizon all-phase non-overlapping ICIR + half-split sign consistency for ENTRY_OVERLAY
-    short_daily_ic = _daily_rank_ic(f_al, fwd_short, e_al, min_cross_section=min_cross_section)
-    raw_short_icir, s_first, s_second, _, _ = _phase_averaged_non_overlapping_stats(
-        short_daily_ic,
-        short_h,
-        calendar_index=active_dates,
-        use_student_t=True,
+    settle_lag_short = entry_shift + short_h
+    cal_settled_short = (
+        active_dates[:-settle_lag_short]
+        if settle_lag_short < len(active_dates)
+        else active_dates[:0]
+    )
+    short_daily_ic = _daily_rank_ic(f_al, fwd_short, e_ic, min_cross_section=min_cross_section)
+    raw_short_icir, s_first, s_second, _, short_pval, short_n, _ = (
+        _phase_averaged_non_overlapping_stats_full(
+            short_daily_ic,
+            short_h,
+            calendar_index=cal_settled_short if len(cal_settled_short) > 0 else active_dates,
+            use_student_t=True,
+        )
     )
     short_icir = float(raw_short_icir * float(effective_direction))
     short_same_sign = bool((s_first * s_second) > 0.0)
@@ -1269,6 +1628,7 @@ def audit_factor_admission(
 
     # Gate 4: Max library correlation (anti-sign-cancellation) + optional incremental Sharpe check
     max_corr = 0.0
+    lib_r2 = 0.0
     other_lib = (
         {k: v for k, v in existing_library.items() if k != factor_name}
         if existing_library
@@ -1283,9 +1643,18 @@ def audit_factor_admission(
             use_abs_daily=use_abs_daily_corr,
             min_overlap_dates=min_overlap_dates,
         )
+        if max_library_r2 is not None and len(other_lib) >= 2:
+            lib_r2 = _max_library_r2(
+                f_al,
+                other_lib,
+                e_al,
+                min_cross_section=min_cross_section,
+                min_overlap_dates=min_overlap_dates,
+            )
 
     inc_ok = True if incremental_sharpe_delta is None else (incremental_sharpe_delta >= 0.0)
-    g4_pass = bool(max_corr < max_library_corr and inc_ok)
+    r2_ok = True if (max_library_r2 is None or len(other_lib) < 2) else (lib_r2 < max_library_r2)
+    g4_pass = bool(max_corr < max_library_corr and r2_ok and inc_ok)
     g4 = AdmissionGateCheck(
         name="gate4_low_corr_incremental",
         passed=g4_pass,
@@ -1294,6 +1663,11 @@ def audit_factor_admission(
         detail=(
             f"max_lib_corr={max_corr:.3f} (<{max_library_corr:.2f}, abs_daily={use_abs_daily_corr})"
             + (
+                f", lib_r2={lib_r2:.3f} (<{max_library_r2:.2f})"
+                if (max_library_r2 is not None and len(other_lib) >= 2)
+                else ""
+            )
+            + (
                 f", delta_sharpe={incremental_sharpe_delta:+.3f}"
                 if incremental_sharpe_delta is not None
                 else ""
@@ -1301,25 +1675,46 @@ def audit_factor_admission(
         ),
     )
 
-    # Gate 5: Horizon-adjusted & causally settled lifecycle health (with short-sample protection)
-    oriented_ic = daily_ic * float(effective_direction)
-    settled_len = max(0, len(oriented_ic) - (entry_shift + primary_horizon))
+    # Gate 5: Horizon-adjusted & causally settled lifecycle health (calendar-aligned so
+    # dead/constant trailing periods register 0.0 IC instead of being dropped via dropna).
+    reindexed_daily_ic = (
+        daily_ic.reindex(cal_settled_dates) if len(cal_settled_dates) > 0 else daily_ic
+    )
+    oriented_ic = reindexed_daily_ic.fillna(0.0) * float(effective_direction)
+    settled_len = int(len(oriented_ic))
     is_short_sample = settled_len < 12 * periods_per_month
     lc = evaluate_factor_lifecycle(
         oriented_ic,
         periods_per_month=periods_per_month,
         horizon=primary_horizon,
-        settle_lag=entry_shift + primary_horizon,
+        settle_lag=0,
     )
-    g5_pass = lc.current_state != "RETIRED"
+    lc_state: FactorLifecycleState = lc.current_state
+    dead_tail_detail = ""
+    if len(cal_settled_dates) > 0:
+        valid_tail = reindexed_daily_ic.notna()
+        w6 = 6 * periods_per_month
+        w12 = 12 * periods_per_month
+        if settled_len >= w6:
+            valid_6m = float(valid_tail.iloc[-w6:].mean())
+            if valid_6m < 0.25:
+                lc_state = "RETIRED"
+                dead_tail_detail = f", trailing_6m_valid={valid_6m:.1%}"
+        if settled_len >= w12 and lc_state == "ACTIVE":
+            valid_12m = float(valid_tail.iloc[-w12:].mean())
+            if valid_12m < 0.50:
+                lc_state = "DORMANT"
+                dead_tail_detail = f", trailing_12m_valid={valid_12m:.1%}"
+    g5_pass = lc_state != "RETIRED"
     g5 = AdmissionGateCheck(
         name="gate5_lifecycle",
         passed=g5_pass,
         metric_value=lc.trailing_12m_ir,
         threshold=0.25,
         detail=(
-            f"state={lc.current_state}, 12m_IR={lc.trailing_12m_ir:.2f}, "
+            f"state={lc_state}, 12m_IR={lc.trailing_12m_ir:.2f}, "
             f"24m_IR={lc.trailing_24m_ir:.2f}"
+            + dead_tail_detail
             + (f", short_sample=True (settled={settled_len}d)" if is_short_sample else "")
         ),
     )
@@ -1406,6 +1801,96 @@ def audit_factor_admission(
                 f"(min -{max_top_group_drop:.2%})"
             )
 
+        top_vs_mid_ok = True
+        if min_top_vs_mid_spread is not None and len(group_cagrs) >= 3:
+            mid_cagr = group_cagrs[len(group_cagrs) // 2]
+            top_vs_mid_ok = bool(
+                np.isfinite(group_cagrs[-1])
+                and np.isfinite(mid_cagr)
+                and (group_cagrs[-1] - mid_cagr) >= min_top_vs_mid_spread
+            )
+
+        liq_ok = True
+        liq_gate_only_ok = True
+        liq_detail = ""
+        liq_panel = liquidity
+        if liq_panel is None and style_controls is not None:
+            _LIQ_KEYS = {
+                "adv20",
+                "log_adv20",
+                "dollar_volume",
+                "log_dollar_volume",
+                "liquidity",
+                "amount_20d",
+            }
+            for sc_name, sc_df in style_controls.items():
+                if sc_name.lower() in _LIQ_KEYS:
+                    liq_panel = sc_df
+                    break
+        if (
+            liq_panel is not None
+            and min_liquid_top_active_excess is not None
+            and liquidity_bottom_quantile > 0.0
+        ):
+            liq_al = liq_panel.reindex(index=active_dates, columns=common_assets)
+            liq_masked = liq_al.where(e_al)
+            liq_pct = liq_masked.rank(axis=1, pct=True)
+            e_liq = e_al & (liq_pct > liquidity_bottom_quantile)
+            if int(e_liq.sum(axis=1).ge(max(2, n_groups)).sum()) >= max(10, primary_horizon):
+                _, liq_top_active, liq_bot_active, _, _, liq_group_cagrs = _evaluate_long_only_gate(
+                    f_oriented,
+                    c_al,
+                    e_liq,
+                    entry_shift=entry_shift,
+                    primary_horizon=primary_horizon,
+                    rebalance_every=reb_step,
+                    n_groups=n_groups,
+                    buy_cost_bps=buy_cost_bps,
+                    sell_cost_bps=sell_cost_bps,
+                    execution_price=exec_al,
+                    benchmark_returns=benchmark_returns,
+                    tradable=trad_al,
+                    n_tranches=n_tranches,
+                    precomputed_asset_returns=precomputed_asset_returns,
+                )
+                liq_floor = min_liquid_top_active_excess
+                if np.isfinite(top_active) and top_active > 0.02 and min_liquid_active_retention > 0.0:
+                    liq_floor = max(liq_floor, min_liquid_active_retention * top_active)
+                liq_ok = bool(
+                    np.isfinite(liq_top_active)
+                    and liq_top_active >= liq_floor
+                )
+                liq_rest_vs_q1 = (
+                    float(np.mean(liq_group_cagrs[1:]) - liq_group_cagrs[0])
+                    if len(liq_group_cagrs) >= 2 and all(np.isfinite(x) for x in liq_group_cagrs)
+                    else float("nan")
+                )
+                full_rest_vs_q1 = (
+                    float(np.mean(group_cagrs[1:]) - group_cagrs[0])
+                    if len(group_cagrs) >= 2 and all(np.isfinite(x) for x in group_cagrs)
+                    else float("nan")
+                )
+                liq_q1_floor = min_gate_short_avoidance
+                if np.isfinite(full_rest_vs_q1) and full_rest_vs_q1 > 0.02 and min_liquid_active_retention > 0.0:
+                    liq_q1_floor = max(liq_q1_floor, min_liquid_active_retention * full_rest_vs_q1)
+                liq_gate_only_ok = bool(
+                    np.isfinite(liq_bot_active)
+                    and np.isfinite(liq_rest_vs_q1)
+                    and liq_bot_active <= -min_gate_short_avoidance
+                    and liq_rest_vs_q1 >= liq_q1_floor
+                )
+                liq_detail = (
+                    f", ex_bot{int(round(liquidity_bottom_quantile * 100))}%_liq_active="
+                    f"{liq_top_active:+.2%} (min {min_liquid_top_active_excess:+.1%})"
+                )
+            else:
+                liq_ok = False
+                liq_gate_only_ok = False
+                liq_detail = (
+                    f", ex_bot{int(round(liquidity_bottom_quantile * 100))}%_liq_active="
+                    "INSUFFICIENT_LIQ_DATA"
+                )
+
         g6_pass = bool(
             np.isfinite(top_active)
             and np.isfinite(ls_spread)
@@ -1415,6 +1900,8 @@ def audit_factor_admission(
             and mono >= min_monotonicity
             and stress_ok
             and inverted_u_ok
+            and top_vs_mid_ok
+            and liq_ok
         )
         g6 = AdmissionGateCheck(
             name="gate6_long_only_tradability",
@@ -1423,7 +1910,8 @@ def audit_factor_admission(
             threshold=min_top_active_excess,
             detail=(
                 f"Q{n_groups}_active={top_active:+.2%}, Q1_active={bot_active:+.2%}, "
-                f"LS_spread={ls_spread:+.2%}, mono={mono:.2f}{stress_detail}{inverted_u_detail} "
+                f"LS_spread={ls_spread:+.2%}, mono={mono:.2f}{stress_detail}"
+                f"{inverted_u_detail}{liq_detail} "
                 f"(min_active={min_top_active_excess:+.1%}, min_LS={min_long_short_spread:+.1%}, "
                 f"min_mono={min_monotonicity:.2f}, tranches={n_tranches})"
             ),
@@ -1431,6 +1919,8 @@ def audit_factor_admission(
         gates_list.append(g6)
     else:
         g6_pass = True
+        liq_gate_only_ok = True
+        liq_panel = None
 
     # Gate 7 (optional): Style + industry neutralization survival
     neutralized_icir = float("nan")
@@ -1438,18 +1928,34 @@ def audit_factor_admission(
     if style_controls or industry is not None:
         f_neut = _neutralize_for_gate7(
             f_oriented,
-            e_al,
+            e_ic,
             style_controls=style_controls,
             industry=industry,
             min_cross_section=min_cross_section,
+            robust_rank=True,
+            include_nonlinear_styles=include_nonlinear_styles,
         )
-        neut_daily_ic = _daily_rank_ic(
-            f_neut, fwd_primary, e_al, min_cross_section=min_cross_section
+        neut_daily_ic_raw = _daily_rank_ic(
+            f_neut, fwd_primary, e_ic, min_cross_section=min_cross_section
+        )
+        raw_valid_dates = daily_ic.dropna().index
+        neut_valid_dates = neut_daily_ic_raw.dropna().index.intersection(raw_valid_dates)
+        neut_valid_ratio = (
+            float(len(neut_valid_dates)) / float(len(raw_valid_dates))
+            if len(raw_valid_dates) > 0
+            else 0.0
+        )
+        # Dates where raw factor had valid IC but style neutralization collapsed to NaN
+        # (collinear with style controls) carry 0.0 residual alpha rather than dropping out.
+        neut_daily_ic = (
+            neut_daily_ic_raw.reindex(raw_valid_dates).fillna(0.0)
+            if len(raw_valid_dates) > 0
+            else neut_daily_ic_raw
         )
         neut_icir_val, _, _, _, _ = _phase_averaged_non_overlapping_stats(
             neut_daily_ic,
             primary_horizon,
-            calendar_index=active_dates,
+            calendar_index=cal_settled_dates if len(cal_settled_dates) > 0 else active_dates,
             use_student_t=True,
         )
         neutralized_icir = float(neut_icir_val)
@@ -1462,6 +1968,7 @@ def audit_factor_admission(
         g7_pass = bool(
             np.isfinite(neutralized_icir)
             and np.isfinite(ic_retention_ratio)
+            and neut_valid_ratio >= 0.50
             and neutralized_icir >= min_neutralized_icir
             and ic_retention_ratio >= min_ic_retention
         )
@@ -1472,7 +1979,8 @@ def audit_factor_admission(
             threshold=min_neutralized_icir,
             detail=(
                 f"neutralized_ICIR={neutralized_icir:.3f} (min {min_neutralized_icir:.2f}), "
-                f"retention={ic_retention_ratio:.1%} (min {min_ic_retention:.0%})"
+                f"retention={ic_retention_ratio:.1%} (min {min_ic_retention:.0%}), "
+                f"neut_cov={neut_valid_ratio:.1%}"
             ),
         )
         gates_list.append(g7)
@@ -1532,12 +2040,15 @@ def audit_factor_admission(
         and base_5_pass
         and g7_pass
         and (not g6_pass)
+        and liq_gate_only_ok
         and np.isfinite(bot_active)
         and np.isfinite(rest_vs_q1)
         and bot_active <= -min_gate_short_avoidance
         and rest_vs_q1 >= min_gate_short_avoidance
     )
 
+    short_pval_ok = True if max_pvalue is None else bool(np.isfinite(short_pval) and short_pval <= max_pvalue)
+    short_n_ok = bool(short_n >= min_non_overlapping_n)
     overlay_prereq = bool(
         g0_pass
         and g1_pass
@@ -1548,6 +2059,8 @@ def audit_factor_admission(
         and short_icir >= min_icir
         and short_same_sign
         and short_dir_consistent
+        and short_pval_ok
+        and short_n_ok
     )
     overlay_ok = overlay_prereq
     if overlay_prereq and require_long_only and require_overlay_cost_pass:
@@ -1592,10 +2105,57 @@ def audit_factor_admission(
             )
             ovl_stress_detail = f", {stress_cost_multiplier:.1f}x_stress={ovl_stress_active:+.2%}"
 
+        ovl_liq_ok = True
+        ovl_liq_detail = ""
+        if (
+            liq_panel is not None
+            and min_liquid_top_active_excess is not None
+            and liquidity_bottom_quantile > 0.0
+        ):
+            liq_al_ovl = liq_panel.reindex(index=active_dates, columns=common_assets)
+            liq_pct_ovl = liq_al_ovl.where(e_al).rank(axis=1, pct=True)
+            e_liq_ovl = e_al & (liq_pct_ovl > liquidity_bottom_quantile)
+            if int(e_liq_ovl.sum(axis=1).ge(max(2, n_groups)).sum()) >= max(10, short_h):
+                _, ovl_liq_active, _, _, _, _ = _evaluate_long_only_gate(
+                    f_oriented,
+                    c_al,
+                    e_liq_ovl,
+                    entry_shift=entry_shift,
+                    primary_horizon=short_h,
+                    rebalance_every=short_h,
+                    n_groups=n_groups,
+                    buy_cost_bps=buy_cost_bps,
+                    sell_cost_bps=sell_cost_bps,
+                    execution_price=exec_al,
+                    benchmark_returns=benchmark_returns,
+                    tradable=trad_al,
+                    n_tranches=n_tranches,
+                    precomputed_asset_returns=precomputed_asset_returns,
+                )
+                ovl_liq_floor = min_liquid_top_active_excess
+                if (
+                    np.isfinite(ovl_top_active)
+                    and ovl_top_active > 0.02
+                    and min_liquid_active_retention > 0.0
+                ):
+                    ovl_liq_floor = max(ovl_liq_floor, min_liquid_active_retention * ovl_top_active)
+                ovl_liq_ok = bool(np.isfinite(ovl_liq_active) and ovl_liq_active >= ovl_liq_floor)
+                ovl_liq_detail = (
+                    f", ex_bot{int(round(liquidity_bottom_quantile * 100))}%_liq_active="
+                    f"{ovl_liq_active:+.2%}"
+                )
+            else:
+                ovl_liq_ok = False
+                ovl_liq_detail = (
+                    f", ex_bot{int(round(liquidity_bottom_quantile * 100))}%_liq_active="
+                    "INSUFFICIENT_LIQ_DATA"
+                )
+
         overlay_ok = bool(
             np.isfinite(ovl_top_active)
             and ovl_top_active >= min_overlay_active_excess
             and ovl_stress_ok
+            and ovl_liq_ok
         )
         gates_list.append(
             AdmissionGateCheck(
@@ -1605,7 +2165,7 @@ def audit_factor_admission(
                 threshold=min_overlay_active_excess,
                 detail=(
                     f"short_{short_h}d_Q{n_groups}_active={ovl_top_active:+.2%}"
-                    f"{ovl_stress_detail} (min {min_overlay_active_excess:+.1%})"
+                    f"{ovl_stress_detail}{ovl_liq_detail} (min {min_overlay_active_excess:+.1%})"
                 ),
             )
         )
@@ -1646,7 +2206,7 @@ def audit_factor_admission(
         second_half_ic=float(second_ic),
         half_life_days=float(hl_days),
         max_library_corr=float(max_corr),
-        lifecycle_state=lc.current_state,
+        lifecycle_state=lc_state,
         effective_direction=effective_direction,
         top_group_cagr=top_cagr,
         top_active_excess=top_active,
@@ -1837,15 +2397,18 @@ def audit_factor_batch(
     if precomputed_mtm is None:
         precomputed_mtm = _build_mtm_returns(px_for_prescore, carry_post_delist_nan=True)
 
-    close_pos = px_for_prescore.where(px_for_prescore > 0.0)
-    c_entry = close_pos.shift(-entry_shift) if entry_shift > 0 else close_pos
-    c_exit = close_pos.ffill()
-    last_pos_mask = close_pos.notna().iloc[::-1].cummax().iloc[::-1]
-    c_exit = c_exit.where(last_pos_mask)
-    fwd_primary = c_exit.shift(-(entry_shift + primary_horizon)) / c_entry - 1.0
+    fwd_primary = _compute_forward_returns_panel(
+        px_for_prescore, entry_shift=entry_shift, horizon=primary_horizon
+    )
+    tradable_opt = audit_kwargs.get("tradable")
+    regime_mask_opt = audit_kwargs.get("regime_mask")
+    rm_sorted_opt = (
+        validate_and_sort_label_series(regime_mask_opt, "regime_mask")
+        if regime_mask_opt is not None
+        else None
+    )
 
     priorities: list[tuple[float, str]] = []
-    raw_pvals: dict[str, float | None] = {}
     no_overlap_names: set[str] = set()
     errored_candidates: dict[str, BaseException] = {}
 
@@ -1859,17 +2422,36 @@ def audit_factor_batch(
             common_assets = (
                 f_df.columns.intersection(close.columns).intersection(eligible.columns)
             )
+            if rm_sorted_opt is not None and len(common_dates) > 0:
+                rm_al = rm_sorted_opt.reindex(common_dates, fill_value=False).to_numpy(dtype=bool)
+                common_dates = common_dates[rm_al]
             if len(common_dates) == 0 or len(common_assets) == 0:
                 no_overlap_names.add(name)
                 priorities.append((float("-inf"), name))
-                raw_pvals[name] = 1.0
                 continue
             f_al = f_df.reindex(index=common_dates, columns=common_assets)
             r_al = fwd_primary.reindex(index=common_dates, columns=common_assets)
             e_arr = validate_and_reindex_eligible(eligible, common_dates, common_assets, "eligible")
             e_al = pd.DataFrame(e_arr, index=common_dates, columns=common_assets)
+            if tradable_opt is not None:
+                tr_full_arr = validate_and_reindex_eligible(
+                    tradable_opt, px_for_prescore.index, common_assets, "tradable"
+                )
+                if entry_shift > 0:
+                    tr_entry_arr = np.zeros_like(tr_full_arr, dtype=bool)
+                    if tr_full_arr.shape[0] > entry_shift:
+                        tr_entry_arr[:-entry_shift] = tr_full_arr[entry_shift:]
+                else:
+                    tr_entry_arr = tr_full_arr
+                tr_entry_df = pd.DataFrame(
+                    tr_entry_arr, index=px_for_prescore.index, columns=common_assets
+                )
+                tr_al = tr_entry_df.reindex(
+                    index=common_dates, columns=common_assets, fill_value=False
+                ).to_numpy(dtype=bool)
+                e_al = pd.DataFrame(e_arr & tr_al, index=common_dates, columns=common_assets)
             daily_ic = _daily_rank_ic(f_al, r_al, e_al, min_cross_section=min_cross_section)
-            med_icir, _, _, _, p_val = _phase_averaged_non_overlapping_stats(
+            med_icir, _, _, _, _ = _phase_averaged_non_overlapping_stats(
                 daily_ic,
                 primary_horizon,
                 calendar_index=common_dates,
@@ -1878,13 +2460,11 @@ def audit_factor_batch(
             cand_dir = directions.get(name, global_dir) if directions else global_dir
             score = float(med_icir * float(cand_dir)) if cand_dir is not None else abs(med_icir)
             priorities.append((score, name))
-            raw_pvals[name] = p_val
         except Exception as exc:
             if not isolate_candidate_errors:
                 raise
             errored_candidates[name] = exc
             priorities.append((float("-inf"), name))
-            raw_pvals[name] = 1.0
 
     ordered_names = [
         name
@@ -1894,16 +2474,14 @@ def audit_factor_batch(
         )
     ]
 
-    fdr_df = adjust_pvalues(raw_pvals, method=fdr_method, total_trials=total_trials)
-    fdr_q_map = dict(zip(fdr_df["hypothesis_id"], fdr_df["adjusted_p"], strict=True))
-
     active_library: dict[str, pd.DataFrame] = dict(existing_library) if existing_library else {}
     active_gate_library: dict[str, pd.DataFrame] = {}
     active_overlay_library: dict[str, pd.DataFrame] = {}
-    results: dict[str, FactorAdmissionResult] = {}
-    rows: list[dict[str, Any]] = []
+    raw_results: dict[str, FactorAdmissionResult] = {}
+    actual_pvals: dict[str, float | None] = {}
     use_abs_daily_corr = bool(audit_kwargs.get("use_abs_daily_corr", True))
     min_overlap_dates = int(audit_kwargs.get("min_overlap_dates", 0))
+    max_library_r2_val: float | None = audit_kwargs.get("max_library_r2", 0.70)
 
     for name in ordered_names:
         cand_dir = directions.get(name, global_dir) if directions else global_dir
@@ -1957,7 +2535,7 @@ def audit_factor_batch(
                     raise
                 res = _error_reject_result(name, exc, cand_dir)
 
-        # Deduplicate GATE_ONLY and ENTRY_OVERLAY against previously admitted peers
+        # Deduplicate GATE_ONLY and ENTRY_OVERLAY against previously admitted peers (corr + R^2)
         peer_lib = (
             active_gate_library
             if res.route == "GATE_ONLY"
@@ -1966,35 +2544,37 @@ def audit_factor_batch(
             else None
         )
         if peer_lib:
-            peer_route = res.route
-            peer_max_corr = _max_pairwise_spearman_corr(
+            res = _check_peer_library_dedup(
                 candidates[name],
+                res,
                 peer_lib,
                 eligible,
                 min_cross_section=min_cross_section,
-                use_abs_daily=use_abs_daily_corr,
+                max_library_corr=max_library_corr,
+                max_library_r2=max_library_r2_val,
+                use_abs_daily_corr=use_abs_daily_corr,
                 min_overlap_dates=min_overlap_dates,
             )
-            if peer_max_corr >= max_library_corr:
-                dup_gate = AdmissionGateCheck(
-                    name="gate4_low_corr_incremental",
-                    passed=False,
-                    metric_value=max(res.max_library_corr, peer_max_corr),
-                    threshold=max_library_corr,
-                    detail=(
-                        f"max_peer_lib_corr={peer_max_corr:.3f} (>={max_library_corr:.2f}, "
-                        f"duplicate of admitted {peer_route})"
-                    ),
-                )
-                res = replace(
-                    res,
-                    admitted=False,
-                    route="REJECT",
-                    gates=_replace_or_append_gate(res.gates, dup_gate),
-                    max_library_corr=max(res.max_library_corr, peer_max_corr),
-                )
 
-        # Optional batch-level FDR enforcement
+        raw_results[name] = res
+        actual_pvals[name] = (
+            res.non_overlapping_pvalue if math.isfinite(res.non_overlapping_pvalue) else 1.0
+        )
+        if res.route in ("MAIN_POOL", "REGIME_SCOPED", "CONDITIONAL_REGIME"):
+            active_library[name] = candidates[name]
+        elif res.route == "GATE_ONLY":
+            active_gate_library[name] = candidates[name]
+        elif res.route == "ENTRY_OVERLAY":
+            active_overlay_library[name] = candidates[name]
+
+    # Compute batch-level FDR strictly from actual audit_factor_admission p-values
+    fdr_df = adjust_pvalues(actual_pvals, method=fdr_method, total_trials=total_trials)
+    fdr_q_map = dict(zip(fdr_df["hypothesis_id"], fdr_df["adjusted_p"], strict=True))
+
+    results: dict[str, FactorAdmissionResult] = {}
+    rows: list[dict[str, Any]] = []
+    for name in ordered_names:
+        res = raw_results[name]
         q_val = float(fdr_q_map.get(name, 1.0))
         if fdr_alpha is not None and res.admitted and q_val > fdr_alpha:
             fdr_gate = AdmissionGateCheck(
@@ -2010,15 +2590,7 @@ def audit_factor_batch(
                 route="REJECT",
                 gates=res.gates + (fdr_gate,),
             )
-
         results[name] = res
-        if res.route in ("MAIN_POOL", "CONDITIONAL_REGIME"):
-            active_library[name] = candidates[name]
-        elif res.route == "GATE_ONLY":
-            active_gate_library[name] = candidates[name]
-        elif res.route == "ENTRY_OVERLAY":
-            active_overlay_library[name] = candidates[name]
-
         rows.append(_summary_row(res, q_val))
 
     return _build_batch_admission_result(results, rows)
@@ -2173,7 +2745,11 @@ def audit_factor_stream(
     validate_numeric_frame(close, "close")
     validate_wide_frame_axes(eligible, "eligible")
 
-    names = list(factor_names)
+    names = [validate_non_empty_str(n, "factor_names") for n in factor_names]
+    if len(set(names)) != len(names):
+        raise ValueError(
+            "Duplicate factor names detected in audit_factor_stream; factor_names must be unique."
+        )
     if not names:
         return BatchAdmissionResult(
             results={},
@@ -2218,6 +2794,7 @@ def audit_factor_stream(
     raw_pvals: dict[str, float | None] = {}
     use_abs_daily_corr = bool(audit_kwargs.get("use_abs_daily_corr", True))
     min_overlap_dates = int(audit_kwargs.get("min_overlap_dates", 0))
+    max_library_r2_val: float | None = audit_kwargs.get("max_library_r2", 0.70)
 
     if ckpt_file is not None:
         ckpt_file.parent.mkdir(parents=True, exist_ok=True)
@@ -2278,33 +2855,17 @@ def audit_factor_stream(
                 else None
             )
             if peer_lib:
-                peer_route = res.route
-                peer_max_corr = _max_pairwise_spearman_corr(
+                res = _check_peer_library_dedup(
                     f_df,
+                    res,
                     peer_lib,
                     eligible,
                     min_cross_section=min_cross_section,
-                    use_abs_daily=use_abs_daily_corr,
+                    max_library_corr=max_library_corr,
+                    max_library_r2=max_library_r2_val,
+                    use_abs_daily_corr=use_abs_daily_corr,
                     min_overlap_dates=min_overlap_dates,
                 )
-                if peer_max_corr >= max_library_corr:
-                    dup_gate = AdmissionGateCheck(
-                        name="gate4_low_corr_incremental",
-                        passed=False,
-                        metric_value=max(res.max_library_corr, peer_max_corr),
-                        threshold=max_library_corr,
-                        detail=(
-                            f"max_peer_lib_corr={peer_max_corr:.3f} (>={max_library_corr:.2f}, "
-                            f"duplicate of admitted {peer_route})"
-                        ),
-                    )
-                    res = replace(
-                        res,
-                        admitted=False,
-                        route="REJECT",
-                        gates=_replace_or_append_gate(res.gates, dup_gate),
-                        max_library_corr=max(res.max_library_corr, peer_max_corr),
-                    )
         except Exception as exc:
             if not isolate_candidate_errors:
                 raise

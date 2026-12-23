@@ -56,7 +56,8 @@ def test_degenerate_inputs_do_not_crash() -> None:
 
     assert fe.pure_factor_returns(f_nan, ret, style_exposures={"s": f_const}, eligible=elig_true).n_dates == 0
     assert fe.pure_factor_returns(f_const, ret, style_exposures={"s": f_norm}, eligible=elig_true).n_dates == 0
-    assert fe.pure_factor_returns(f_inf, ret, style_exposures={"s": f_norm}, eligible=elig_true).n_dates > 50
+    f_style_indep = pd.DataFrame(rng.standard_normal((80, 30)), index=dates, columns=assets)
+    assert fe.pure_factor_returns(f_inf, ret, style_exposures={"s": f_style_indep}, eligible=elig_true).n_dates > 50
 
     assert fe.factor_crowding_metrics(f_nan, activity=close, returns=ret, eligible=elig_true).crowded_fraction == 0.0
     assert fe.factor_crowding_metrics(f_norm, activity=close, returns=ret, eligible=elig_false).crowded_fraction == 0.0

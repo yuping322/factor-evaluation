@@ -279,8 +279,10 @@ def validate_real_numeric_dtype(dtype: Any, name: str) -> None:
 def validate_and_sort_time_series(
     obj: pd.Series | pd.DataFrame,
     name: str,
+    *,
+    allow_inf: bool = False,
 ) -> pd.Series | pd.DataFrame:
-    """Validate unique index/columns, real numeric dtypes, tz-naive/non-NaT dates, and sort chronologically."""
+    """Validate unique index/columns, real numeric dtypes, finite values, tz-naive/non-NaT dates, and sort chronologically."""
     if not isinstance(obj, (pd.Series, pd.DataFrame)):
         raise TypeError(
             f"Parameter '{name}' must be a pandas Series or DataFrame, got {type(obj).__name__}."
@@ -295,6 +297,10 @@ def validate_and_sort_time_series(
             validate_real_numeric_dtype(dtype, f"{name}[{col!r}]")
     else:
         validate_real_numeric_dtype(obj.dtype, name)
+    if not allow_inf:
+        arr = obj.to_numpy(dtype=np.float64, copy=False)
+        if arr.size > 0 and np.isinf(arr).any():
+            raise ValueError(f"Parameter '{name}' must not contain infinite (+/-inf) values.")
     if isinstance(idx, pd.DatetimeIndex):
         if idx.tz is not None:
             raise ValueError(f"Parameter '{name}' must have a timezone-naive date index.")

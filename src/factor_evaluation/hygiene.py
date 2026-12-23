@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Mapping
 from dataclasses import dataclass
 
 import numpy as np
@@ -42,6 +43,17 @@ class PitTruncationAuditResult:
     max_abs_diff: float
     n_changed_cells: int
     n_compared_cells: int
+    passes: bool
+
+
+@dataclass(frozen=True, slots=True)
+class MultiCutoffPitAuditResult:
+    """Result of auditing strict point-in-time truncation invariance across multiple cutoffs."""
+
+    per_cutoff: tuple[PitTruncationAuditResult, ...]
+    worst_cutoff: pd.Timestamp | None
+    max_abs_diff: float
+    total_changed_cells: int
     passes: bool
 
 
@@ -216,7 +228,9 @@ def diagnose_lead_lag(
     if math.isfinite(max_lead) and math.isfinite(max_lag) and max_lag > 1e-12:
         ratio = float(max_lead / max_lag)
         suspect = bool(ratio >= v_ratio and max_lead > 0.02)
-    elif math.isfinite(max_lead) and max_lead > 0.02 and not math.isfinite(max_lag):
+    elif math.isfinite(max_lead) and max_lead > 0.02 and (
+        not math.isfinite(max_lag) or max_lag <= 1e-12
+    ):
         ratio = math.inf
         suspect = True
     else:
@@ -242,8 +256,8 @@ def audit_pit_truncation(
 ) -> PitTruncationAuditResult:
     """Verify historical factor/signal outputs up to ``cutoff_date`` do not change when future data is truncated."""
     v_atol = validate_float(atol, "atol", min_value=0.0)
-    full_output = validate_and_sort_time_series(full_output, "full_output")
-    truncated_output = validate_and_sort_time_series(truncated_output, "truncated_output")
+    full_output = validate_and_sort_time_series(full_output, "full_output", allow_inf=True)
+    truncated_output = validate_and_sort_time_series(truncated_output, "truncated_output", allow_inf=True)
     if cutoff_date is None:
         cutoff = pd.Timestamp(truncated_output.index.max())
     else:
@@ -282,6 +296,48 @@ def audit_pit_truncation(
     )
 
 
+def audit_pit_truncation_multi_cutoff(
+    full_output: pd.DataFrame,
+    truncated_outputs: Mapping[pd.Timestamp | str, pd.DataFrame],
+    *,
+    atol: float = 1e-12,
+) -> MultiCutoffPitAuditResult:
+    """Verify historical outputs across multiple cutoffs to catch late-window lookahead."""
+    if not truncated_outputs:
+        return MultiCutoffPitAuditResult((), None, math.nan, 0, False)
+    results: list[PitTruncationAuditResult] = []
+    for raw_cutoff, trunc_df in truncated_outputs.items():
+        res = audit_pit_truncation(
+            full_output,
+            trunc_df,
+            cutoff_date=pd.Timestamp(raw_cutoff),
+            atol=atol,
+        )
+        results.append(res)
+    results.sort(key=lambda r: r.cutoff_date)
+    total_changed = sum(r.n_changed_cells for r in results)
+    all_pass = all(r.passes for r in results)
+    worst: PitTruncationAuditResult | None = None
+    max_diff = 0.0
+    for r in results:
+        if not r.passes and worst is None:
+            worst = r
+        if math.isnan(r.max_abs_diff):
+            max_diff = math.nan
+            worst = r
+        elif not math.isnan(max_diff) and r.max_abs_diff > max_diff:
+            max_diff = r.max_abs_diff
+            if not r.passes:
+                worst = r
+    return MultiCutoffPitAuditResult(
+        per_cutoff=tuple(results),
+        worst_cutoff=worst.cutoff_date if worst is not None else None,
+        max_abs_diff=max_diff,
+        total_changed_cells=total_changed,
+        passes=all_pass,
+    )
+
+
 def audit_return_panel(
     returns: pd.DataFrame,
     *,
@@ -289,7 +345,7 @@ def audit_return_panel(
 ) -> ReturnPanelAuditResult:
     """Audit a wide return panel for missingness, zero-return padding, infinities, and extremes."""
     v_ext = validate_float(extreme_threshold, "extreme_threshold", min_exclusive=0.0)
-    returns = validate_and_sort_time_series(returns, "returns")
+    returns = validate_and_sort_time_series(returns, "returns", allow_inf=True)
     arr = returns.to_numpy(dtype=np.float64, copy=False)
     total = arr.size
     if total == 0:
@@ -440,11 +496,13 @@ def diagnose_scale_exposure(
 
 __all__ = [
     "LeadLagDiagnosticResult",
+    "MultiCutoffPitAuditResult",
     "PitTruncationAuditResult",
     "ReturnPanelAuditResult",
     "ScaleExposureResult",
     "ZeroInflationResult",
     "audit_pit_truncation",
+    "audit_pit_truncation_multi_cutoff",
     "audit_return_panel",
     "detect_zero_inflation",
     "diagnose_lead_lag",

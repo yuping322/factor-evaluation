@@ -1170,36 +1170,105 @@ def staggered_factor_portfolios(
     num_group_cols = [c for c in GROUPS_COLUMNS if c != "reason"]
     all_groups = pd.concat([r.groups[num_group_cols] for r in tranche_results], axis=0)
     avg_groups = all_groups.groupby(level=["date", "group"], sort=True).mean()
-    avg_groups["gross_nav"] = (
-        (1.0 + avg_groups["gross_return"].fillna(0.0)).groupby(level="group").cumprod()
-    )
-    avg_groups["net_nav"] = (
-        (1.0 + avg_groups["net_return"].fillna(0.0)).groupby(level="group").cumprod()
-    )
-    avg_groups["reason"] = pd.Series("", index=avg_groups.index, dtype="string")
+    # Propagate terminal tranche failures instead of silently wiping reasons to "".
+    all_reasons = pd.concat([r.groups["reason"].fillna("") for r in tranche_results], axis=0)
+    term_priority = ("MISSING_HELD_RETURN", "INSOLVENT", "TERMINATED")
+
+    def _merge_reason(s: pd.Series) -> str:
+        vals = set(s.tolist())
+        for tr in term_priority:
+            if tr in vals:
+                return tr
+        return ""
+
+    merged_reasons = all_reasons.groupby(level=["date", "group"], sort=True).apply(_merge_reason)
+    has_term = merged_reasons.isin(term_priority)
+    if bool(has_term.any()):
+        avg_groups.loc[has_term, ["gross_return", "net_return"]] = np.nan
+    gross_nav = (1.0 + avg_groups["gross_return"].fillna(0.0)).groupby(level="group").cumprod()
+    net_nav = (1.0 + avg_groups["net_return"].fillna(0.0)).groupby(level="group").cumprod()
+    avg_groups["gross_nav"] = gross_nav.where(avg_groups["gross_return"].notna(), np.nan)
+    avg_groups["net_nav"] = net_nav.where(avg_groups["net_return"].notna(), np.nan)
+    avg_groups["reason"] = merged_reasons.reindex(avg_groups.index).fillna("").astype("string")
     avg_groups = avg_groups.reindex(columns=list(GROUPS_COLUMNS))
 
-    all_rel = pd.concat([r.relative[["benchmark_return"]] for r in tranche_results], axis=0)
-    bench_ret = all_rel.groupby(level=0, sort=True)["benchmark_return"].mean()
-    path_dates = bench_ret.index
+    path_dates = avg_groups.index.get_level_values("date").unique().sort_values()
+    # Use the earliest tranche's benchmark path so later tranches' step==0 (0.0) never dilute benchmark_return.
+    bench_ret = base.relative["benchmark_return"].reindex(path_dates).astype(np.float64)
+    bench_nav_arr = np.full(len(path_dates), np.nan, dtype=np.float64)
+    bench_gap_flags = np.zeros(len(path_dates), dtype=bool)
+    bench_gap_seen = False
+    bench_nav_running = 1.0
+    for i, b_val in enumerate(bench_ret.to_numpy(dtype=np.float64, copy=False)):
+        if i == 0:
+            bench_nav_arr[i] = 1.0
+            continue
+        if math.isnan(b_val):
+            bench_gap_seen = True
+            bench_nav_arr[i] = np.nan
+        elif bench_gap_seen:
+            bench_nav_arr[i] = np.nan
+        else:
+            bench_nav_running *= 1.0 + b_val
+            if not math.isfinite(bench_nav_running):
+                cur_date_str = path_dates[i].date().isoformat()
+                raise FloatingPointError(f"Non-finite benchmark NAV on {cur_date_str}.")
+            bench_nav_arr[i] = bench_nav_running
+        bench_gap_flags[i] = bench_gap_seen
+    bench_nav = pd.Series(bench_nav_arr, index=path_dates, dtype=np.float64)
+
     net_unstacked = avg_groups["net_return"].unstack("group").reindex(path_dates)  # noqa: PD010
+    gross_unstacked = avg_groups["gross_return"].unstack("group").reindex(path_dates)  # noqa: PD010
+    net_nav_unstacked = avg_groups["net_nav"].unstack("group").reindex(path_dates)  # noqa: PD010
+    reason_unstacked = avg_groups["reason"].unstack("group").reindex(path_dates).fillna("")  # noqa: PD010
+
     top_g = int(groups)
     bot_g = 1
     high_net = net_unstacked[top_g] if top_g in net_unstacked.columns else pd.Series(np.nan, index=path_dates)
     low_net = net_unstacked[bot_g] if bot_g in net_unstacked.columns else pd.Series(np.nan, index=path_dates)
+    high_gross = gross_unstacked[top_g] if top_g in gross_unstacked.columns else pd.Series(np.nan, index=path_dates)
+    low_gross = gross_unstacked[bot_g] if bot_g in gross_unstacked.columns else pd.Series(np.nan, index=path_dates)
+    sel_net_nav = (
+        (net_nav_unstacked[top_g] if top_g in net_nav_unstacked.columns else pd.Series(np.nan, index=path_dates))
+        if direction == "high"
+        else (net_nav_unstacked[bot_g] if bot_g in net_nav_unstacked.columns else pd.Series(np.nan, index=path_dates))
+    )
     high_active = high_net - bench_ret
     low_active = low_net - bench_ret
     sel_active = high_active if direction == "high" else low_active
+    sel_rel_nav = pd.Series(
+        np.where(
+            np.isfinite(sel_net_nav.to_numpy(dtype=np.float64))
+            & np.isfinite(bench_nav_arr)
+            & (bench_nav_arr > 0.0),
+            sel_net_nav.to_numpy(dtype=np.float64) / np.where(bench_nav_arr > 0.0, bench_nav_arr, np.nan),
+            np.nan,
+        ),
+        index=path_dates,
+        dtype=np.float64,
+    )
+    high_r = reason_unstacked[top_g] if top_g in reason_unstacked.columns else pd.Series("", index=path_dates)
+    low_r = reason_unstacked[bot_g] if bot_g in reason_unstacked.columns else pd.Series("", index=path_dates)
+    path_incomplete = high_r.isin(term_priority) | low_r.isin(term_priority)
+    rel_reason = pd.Series(
+        np.where(
+            path_incomplete.to_numpy(dtype=bool),
+            "PATH_INCOMPLETE",
+            np.where(bench_gap_flags, "BENCHMARK_GAP", ""),
+        ),
+        index=path_dates,
+        dtype="string",
+    )
     rel_df = pd.DataFrame(
         {
             "benchmark_return": bench_ret,
-            "benchmark_nav": (1.0 + bench_ret.fillna(0.0)).cumprod(),
+            "benchmark_nav": bench_nav,
             "high_active": high_active,
             "low_active": low_active,
             "selected_active": sel_active,
-            "selected_relative_nav": (1.0 + sel_active.fillna(0.0)).cumprod(),
-            "high_minus_low": high_net - low_net,
-            "reason": pd.Series("", index=path_dates, dtype="string"),
+            "selected_relative_nav": sel_rel_nav,
+            "high_minus_low": high_gross - low_gross,
+            "reason": rel_reason,
         },
         index=path_dates,
         columns=list(RELATIVE_COLUMNS),
@@ -1211,5 +1280,9 @@ def staggered_factor_portfolios(
         groups=avg_groups,
         rebalances=base.rebalances,
         relative=rel_df,
-        issues=base.issues,
+        issues=(
+            pd.concat([r.issues for r in tranche_results if not r.issues.empty], axis=0)
+            if any(not r.issues.empty for r in tranche_results)
+            else base.issues
+        ),
     )
