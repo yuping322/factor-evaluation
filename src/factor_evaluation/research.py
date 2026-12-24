@@ -20,7 +20,9 @@ from factor_evaluation._validate import (
     validate_float,
     validate_int,
     validate_method,
+    validate_naive_timestamp,
     validate_numeric_frame,
+    validate_real_numeric_dtype,
     validate_sign,
     validate_wide_frame_axes,
 )
@@ -255,163 +257,6 @@ def evaluate_horizons(
     return pd.DataFrame(rows)
 
 
-def neutralize_cross_section(
-    factor: pd.DataFrame,
-    *,
-    eligible: pd.DataFrame,
-    industry: pd.DataFrame,
-    market_cap: pd.DataFrame,
-    extra_exposures: dict[str, pd.DataFrame] | None = None,
-) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Point-in-time daily cross-sectional OLS neutralization (Section 3.4).
-
-    Uses scale-invariant ``is_constant_1d`` so constant large market caps
-    (e.g. ``1e10`` with ``log`` floating-point noise ``~3.5e-15``) are cleanly
-    flagged as ``DEGENERATE_EXPOSURE`` instead of ``RANK_DEFICIENT``.
-    """
-    dates, symbols = validate_wide_frame_axes(factor, "factor")
-    validate_aligned_axes(factor, eligible, "factor", "eligible")
-    validate_aligned_axes(factor, industry, "factor", "industry")
-    validate_aligned_axes(factor, market_cap, "factor", "market_cap")
-
-    f_arr = validate_numeric_frame(factor, "factor")
-    e_arr = validate_eligible_frame(eligible, "eligible")
-    cap_arr = validate_numeric_frame(market_cap, "market_cap")
-
-    extra_names = sorted(extra_exposures.keys()) if extra_exposures else []
-    extra_arrs: list[np.ndarray] = []
-    for name in extra_names:
-        assert extra_exposures is not None
-        df_ex = extra_exposures[name]
-        validate_aligned_axes(factor, df_ex, "factor", f"extra_exposures[{name!r}]")
-        extra_arrs.append(validate_numeric_frame(df_ex, f"extra_exposures[{name!r}]"))
-
-    n_dates, n_cols = f_arr.shape
-    resid_arr = np.full((n_dates, n_cols), np.nan, dtype=np.float64)
-    diag_rows: list[dict[str, object]] = []
-
-    for i in range(n_dates):
-        u_mask = e_arr[i]
-        ind_row = industry.iloc[i]
-        ind_valid = ind_row.notna().to_numpy(dtype=bool)
-        cap_valid = (~np.isnan(cap_arr[i])) & (cap_arr[i] > 0.0)
-        base_valid = u_mask & (~np.isnan(f_arr[i])) & ind_valid & cap_valid
-        for ex_arr in extra_arrs:
-            base_valid &= ~np.isnan(ex_arr[i])
-
-        n_obs = int(base_valid.sum())
-        n_elig = int(u_mask.sum())
-        miss_rate = 1.0 - (n_obs / n_elig) if n_elig > 0 else math.nan
-
-        if n_obs == 0:
-            diag_rows.append(
-                {
-                    "date": dates[i],
-                    "n_obs": 0,
-                    "n_cols": 0,
-                    "matrix_rank": 0,
-                    "missing_rate": miss_rate,
-                    "reason": "NO_OBSERVATIONS",
-                }
-            )
-            continue
-
-        cats = sorted({str(v) for v in ind_row.iloc[base_valid]})
-        cols_list: list[np.ndarray] = [np.ones(n_obs, dtype=np.float64)]
-        ind_vals = np.array([str(v) for v in ind_row.iloc[base_valid]], dtype=object)
-        for cat in cats[1:]:
-            cols_list.append((ind_vals == cat).astype(np.float64))
-
-        raw_cap = cap_arr[i, base_valid]
-        log_cap = np.log(raw_cap)
-        cap_std = float(np.std(log_cap, ddof=0))
-        degenerate = is_constant_1d(raw_cap) or is_constant_1d(log_cap) or cap_std < STD_TOL
-        if not degenerate:
-            cols_list.append((log_cap - float(np.mean(log_cap))) / cap_std)
-
-        for ex_arr in extra_arrs:
-            ex_vals = ex_arr[i, base_valid]
-            ex_std = float(np.std(ex_vals, ddof=0))
-            if is_constant_1d(ex_vals) or ex_std < STD_TOL:
-                degenerate = True
-                break
-            cols_list.append((ex_vals - float(np.mean(ex_vals))) / ex_std)
-
-        n_design_cols = len(cols_list) + (1 if degenerate else 0)
-        if degenerate:
-            diag_rows.append(
-                {
-                    "date": dates[i],
-                    "n_obs": n_obs,
-                    "n_cols": n_design_cols,
-                    "matrix_rank": 0,
-                    "missing_rate": miss_rate,
-                    "reason": "DEGENERATE_EXPOSURE",
-                }
-            )
-            continue
-
-        x_mat = np.column_stack(cols_list)
-        if n_obs <= n_design_cols:
-            diag_rows.append(
-                {
-                    "date": dates[i],
-                    "n_obs": n_obs,
-                    "n_cols": n_design_cols,
-                    "matrix_rank": int(np.linalg.matrix_rank(x_mat)),
-                    "missing_rate": miss_rate,
-                    "reason": "INSUFFICIENT_OBSERVATIONS",
-                }
-            )
-            continue
-
-        rank = int(np.linalg.matrix_rank(x_mat))
-        if rank < n_design_cols:
-            diag_rows.append(
-                {
-                    "date": dates[i],
-                    "n_obs": n_obs,
-                    "n_cols": n_design_cols,
-                    "matrix_rank": rank,
-                    "missing_rate": miss_rate,
-                    "reason": "RANK_DEFICIENT",
-                }
-            )
-            continue
-
-        y_vec = f_arr[i, base_valid]
-        y_sd = float(np.std(y_vec, ddof=0))
-        beta, _, _, _ = np.linalg.lstsq(x_mat, y_vec, rcond=None)
-        resid_vec = y_vec - x_mat @ beta
-        resid_sd = float(np.std(resid_vec, ddof=0))
-        if not math.isfinite(resid_sd) or resid_sd <= 1e-10 * max(1.0, y_sd):
-            diag_rows.append(
-                {
-                    "date": dates[i],
-                    "n_obs": n_obs,
-                    "n_cols": n_design_cols,
-                    "matrix_rank": rank,
-                    "missing_rate": miss_rate,
-                    "reason": "COLLINEAR_RESIDUAL",
-                }
-            )
-            continue
-        resid_arr[i, base_valid] = resid_vec
-        diag_rows.append(
-            {
-                "date": dates[i],
-                "n_obs": n_obs,
-                "n_cols": n_design_cols,
-                "matrix_rank": rank,
-                "missing_rate": miss_rate,
-                "reason": pd.NA,
-            }
-        )
-
-    resid_df = pd.DataFrame(resid_arr, index=dates, columns=symbols)
-    diag_df = pd.DataFrame(diag_rows).set_index("date")
-    diag_df["reason"] = diag_df["reason"].astype("string")
-    return resid_df, diag_df
 
 
 def neutralization_audit(
@@ -426,12 +271,12 @@ def neutralization_audit(
     """Audit whether a neutralized factor truly removed residual exposure correlation."""
     v_max = validate_float(max_residual_corr, "max_residual_corr", min_value=0.0, max_inclusive=1.0)
     v_min_cs = validate_int(min_cross_section, "min_cross_section", min_value=2)
-    raw_factor = validate_and_sort_time_series(raw_factor, "raw_factor")
-    neutralized_factor = validate_and_sort_time_series(neutralized_factor, "neutralized_factor")
+    raw_factor = validate_and_sort_time_series(raw_factor, "raw_factor", expected_type="dataframe")
+    neutralized_factor = validate_and_sort_time_series(neutralized_factor, "neutralized_factor", expected_type="dataframe")
     if not exposures:
         raise ValueError("Parameter 'exposures' must be a non-empty mapping.")
     exposures = {
-        k: validate_and_sort_time_series(df, f"exposures[{k!r}]")
+        k: validate_and_sort_time_series(df, f"exposures[{k!r}]", expected_type="dataframe")
         for k, df in exposures.items()
     }
 
@@ -525,12 +370,16 @@ def purged_oos_split(
     """
     if not isinstance(dates, pd.DatetimeIndex) or len(dates) == 0:
         raise ValueError("dates must be a non-empty DatetimeIndex.")
+    if dates.tz is not None:
+        raise ValueError("Parameter 'dates' must have a timezone-naive DatetimeIndex.")
+    if dates.isna().any():
+        raise ValueError("Parameter 'dates' must not contain NaT values.")
     if not dates.is_monotonic_increasing or not dates.is_unique:
         raise ValueError("dates must be unique and strictly increasing.")
     v_h = validate_int(horizon, "horizon", min_value=1)
     v_e = validate_int(entry_shift, "entry_shift", min_value=0)
     v_ex = validate_int(extra_embargo, "extra_embargo", min_value=0)
-    split_ts = pd.Timestamp(split_date)
+    split_ts = validate_naive_timestamp(split_date, "split_date")
     embargo_bars = v_e + v_h + v_ex
 
     test_pos = int(dates.searchsorted(split_ts, side="left"))
@@ -578,6 +427,7 @@ def ablation_compare(
     candidate_direction = validate_sign(candidate_direction, "candidate_direction")
     v_block = validate_int(block_size, "block_size", min_value=1)
     v_boot = validate_int(n_bootstrap, "n_bootstrap", min_value=1)
+    v_seed = validate_int(seed, "seed", min_value=0)
     v_conf = validate_float(confidence, "confidence", min_value=0.0, max_exclusive=1.0)
     if v_conf <= 0.0:
         raise ValueError("Parameter 'confidence' must be in (0, 1).")
@@ -696,7 +546,7 @@ def ablation_compare(
     elif v_block >= n_common:
         ci_reason = "BLOCK_SIZE_TOO_LARGE"
     else:
-        rng = np.random.default_rng(seed)
+        rng = np.random.default_rng(v_seed)
         boot_means = block_bootstrap_mean(
             pd.Series(valid_diff, dtype="float64"),
             block_size=v_block,
@@ -743,7 +593,7 @@ def capacity_stress(
     v_lim = validate_float(
         participation_limit, "participation_limit", min_exclusive=0.0, max_inclusive=1.0
     )
-    adv = validate_and_sort_time_series(adv, "adv", allow_inf=True)
+    adv = validate_and_sort_time_series(adv, "adv", allow_inf=True, expected_type="dataframe")
     if not isinstance(rebalances, pd.DataFrame):
         raise TypeError(
             f"Parameter 'rebalances' must be a pandas DataFrame, got {type(rebalances).__name__}."
@@ -759,8 +609,11 @@ def capacity_stress(
             "implied_capital_cap": math.nan,
         }
 
+    if not rebalances.columns.is_unique:
+        raise ValueError("Parameter 'rebalances' columns must not contain duplicate labels.")
     if "trade_value" not in rebalances.columns:
         raise ValueError("Parameter 'rebalances' must contain a 'trade_value' column.")
+    validate_real_numeric_dtype(rebalances["trade_value"].dtype, "rebalances['trade_value']")
     tv_series = rebalances["trade_value"].astype(np.float64)
     if np.isinf(tv_series.to_numpy(dtype=np.float64, copy=False)).any():
         raise ValueError("Parameter 'rebalances[trade_value]' must not contain +/-inf values.")

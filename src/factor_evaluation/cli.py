@@ -117,7 +117,7 @@ def _cmd_audit(args: argparse.Namespace) -> int:
     for col, dtype in zip(raw_eligible.columns, raw_eligible.dtypes, strict=True):
         if pd.api.types.is_bool_dtype(dtype):
             continue
-        if pd.api.types.is_numeric_dtype(dtype):
+        if pd.api.types.is_numeric_dtype(dtype) and not pd.api.types.is_complex_dtype(dtype):
             vals = raw_eligible[col].to_numpy()
             if ((vals == 0) | (vals == 1)).all():
                 continue

@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "factor-evaluation"
-version = "1.0.0"
+version = "2.0.0"
 description = "Cross-sectional equity factor evaluation: statistics, canonical equal-weight portfolios, and auditable return paths."
 readme = "README.md"
 requires-python = ">=3.11"

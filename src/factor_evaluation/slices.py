@@ -15,11 +15,8 @@ from factor_evaluation._inference import _has_internal_gap, _newey_west_variance
 from factor_evaluation._math import student_t_two_sided_pvalue
 from factor_evaluation._validate import (
     validate_aligned_axes,
-    validate_date_index,
     validate_eligible_frame,
-    validate_float,
     validate_int,
-    validate_real_numeric_dtype,
     validate_wide_frame_axes,
 )
 from factor_evaluation.overfit import adjust_pvalues
@@ -360,75 +357,9 @@ def evaluate_slices(
     return SliceEvaluationResult(results=results, summary=summary_df, comparisons=comparisons_df)
 
 
-def dynamic_effectiveness_gate(
-    ic_series: pd.Series,
-    *,
-    window: int = 12,
-    min_periods: int = 6,
-    lag: int = 1,
-    entry_shift: int = 0,
-    horizon: int = 1,
-    threshold: float = 0.0,
-    default_active: bool = True,
-) -> pd.Series:
-    """Strictly causal rolling factor-effectiveness gate.
-
-    Activates a sleeve on date ``t`` only when its strictly realized trailing IC
-    over ``[t - lag - window + 1, t - lag]`` exceeds ``threshold``. Enforces
-    ``lag >= entry_shift + horizon`` so unsettled forward returns cannot leak.
-    """
-    if not isinstance(ic_series, pd.Series):
-        raise TypeError("Parameter 'ic_series' must be a pandas Series.")
-    validate_date_index(ic_series.index, "ic_series")
-    validate_real_numeric_dtype(ic_series.dtype, "ic_series")
-    v_win = validate_int(window, "window", min_value=1)
-    v_min = validate_int(min_periods, "min_periods", min_value=1)
-    v_entry = validate_int(entry_shift, "entry_shift", min_value=0)
-    v_horizon = validate_int(horizon, "horizon", min_value=1)
-    v_lag = validate_int(lag, "lag", min_value=1)
-    min_causal_lag = v_entry + v_horizon
-    if v_lag < min_causal_lag:
-        raise ValueError(
-            f"Parameter 'lag' ({v_lag}) must be >= entry_shift + horizon ({min_causal_lag}) "
-            "to prevent unsettled forward-return leakage."
-        )
-    v_thresh = validate_float(threshold, "threshold")
-    if v_min > v_win:
-        raise ValueError(f"min_periods ({v_min}) cannot exceed window ({v_win}).")
-
-    vals = ic_series.astype(np.float64)
-    if np.isinf(vals.to_numpy()).any():
-        raise ValueError("Parameter 'ic_series' must not contain infinite values.")
-
-    roll_mean = vals.shift(v_lag).rolling(v_win, min_periods=v_min).mean()
-    gate = roll_mean > v_thresh
-    gate = gate.where(roll_mean.notna(), bool(default_active)).astype(bool)
-    return gate
 
 
-def dynamic_effectiveness_gate_from_result(
-    eval_result: EvaluationResult,
-    *,
-    window: int = 12,
-    min_periods: int = 6,
-    lag: int | None = None,
-    threshold: float = 0.0,
-    default_active: bool = True,
-) -> pd.Series:
-    """Build a strictly causal effectiveness gate directly from an ``EvaluationResult``."""
-    entry_shift = eval_result.parameters.entry_shift
-    horizon = eval_result.parameters.horizon
-    eff_lag = entry_shift + horizon if lag is None else lag
-    return dynamic_effectiveness_gate(
-        eval_result.daily["ic"],
-        window=window,
-        min_periods=min_periods,
-        lag=eff_lag,
-        entry_shift=entry_shift,
-        horizon=horizon,
-        threshold=threshold,
-        default_active=default_active,
-    )
+
 
 
 __all__ = [
@@ -436,6 +367,4 @@ __all__ = [
     "SliceEvaluationResult",
     "compare_slices",
     "evaluate_slices",
-    "dynamic_effectiveness_gate",
-    "dynamic_effectiveness_gate_from_result",
 ]

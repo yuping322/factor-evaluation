@@ -16,6 +16,7 @@ from factor_evaluation._validate import (
     validate_and_sort_time_series,
     validate_float,
     validate_int,
+    validate_naive_timestamp,
     validate_unique_axes,
 )
 
@@ -152,11 +153,12 @@ def placebo_test(
     n_trials = validate_int(n_trials, "n_trials", min_value=10)
     n_holdings = validate_int(n_holdings, "n_holdings", min_value=1)
     periods_per_year = validate_int(periods_per_year, "periods_per_year", min_value=1)
+    seed = validate_int(seed, "seed", min_value=0)
     cost_per_rebalance = validate_float(cost_per_rebalance, "cost_per_rebalance", min_value=0.0)
-    asset_returns = validate_and_sort_time_series(asset_returns, "asset_returns")
+    asset_returns = validate_and_sort_time_series(asset_returns, "asset_returns", expected_type="dataframe")
     validate_unique_axes(eligible_mask, "eligible_mask")
 
-    obs_sorted = validate_and_sort_time_series(observed_returns, "observed_returns")
+    obs_sorted = validate_and_sort_time_series(observed_returns, "observed_returns", expected_type="series")
     obs_clean = obs_sorted.replace([np.inf, -np.inf], np.nan).dropna()
     if len(obs_clean) < 2:
         raise ValueError("observed_returns must contain at least 2 finite observations")
@@ -168,7 +170,8 @@ def placebo_test(
         .replace([np.inf, -np.inf], np.nan)
         .to_numpy(dtype=np.float64, copy=False)
     )
-    rebal = pd.DatetimeIndex(sorted({d for d in rebalance_dates if d <= dates[-1]}))
+    rebal_valid = [validate_naive_timestamp(d, "rebalance_dates") for d in rebalance_dates]
+    rebal = pd.DatetimeIndex(sorted({d for d in rebal_valid if d <= dates[-1]}))
     elig_rebal = validate_and_reindex_eligible(
         eligible_mask,
         index=rebal,
@@ -326,8 +329,13 @@ def circular_shift_placebo(
     v_min_cs = validate_int(min_cross_section, "min_cross_section", min_value=2)
     if method not in ("pearson", "rank"):
         raise ValueError(f"method must be 'pearson' or 'rank', got {method!r}.")
-    factor = validate_and_sort_time_series(factor, "factor")
-    forward_returns = validate_and_sort_time_series(forward_returns, "forward_returns")
+    v_obs_override = (
+        validate_float(observed_override, "observed_override")
+        if observed_override is not None
+        else None
+    )
+    factor = validate_and_sort_time_series(factor, "factor", expected_type="dataframe")
+    forward_returns = validate_and_sort_time_series(forward_returns, "forward_returns", expected_type="dataframe")
     if eligible is not None:
         validate_unique_axes(eligible, "eligible")
 
@@ -353,8 +361,8 @@ def circular_shift_placebo(
     f_fin = np.isfinite(f_arr)
     r_fin = np.isfinite(r_arr)
     obs = (
-        float(observed_override)
-        if observed_override is not None
+        v_obs_override
+        if v_obs_override is not None
         else _fast_panel_ic_mean(
             f_arr, r_arr, e_arr & f_fin & r_fin, min_cross_section=v_min_cs, method=method
         )
@@ -392,8 +400,13 @@ def cross_section_shift_placebo(
     v_min_cs = validate_int(min_cross_section, "min_cross_section", min_value=2)
     if method not in ("pearson", "rank"):
         raise ValueError(f"method must be 'pearson' or 'rank', got {method!r}.")
-    factor = validate_and_sort_time_series(factor, "factor")
-    forward_returns = validate_and_sort_time_series(forward_returns, "forward_returns")
+    v_obs_override = (
+        validate_float(observed_override, "observed_override")
+        if observed_override is not None
+        else None
+    )
+    factor = validate_and_sort_time_series(factor, "factor", expected_type="dataframe")
+    forward_returns = validate_and_sort_time_series(forward_returns, "forward_returns", expected_type="dataframe")
     if eligible is not None:
         validate_unique_axes(eligible, "eligible")
 
@@ -419,8 +432,8 @@ def cross_section_shift_placebo(
     f_fin = np.isfinite(f_arr)
     r_fin = np.isfinite(r_arr)
     obs = (
-        float(observed_override)
-        if observed_override is not None
+        v_obs_override
+        if v_obs_override is not None
         else _fast_panel_ic_mean(
             f_arr, r_arr, e_arr & f_fin & r_fin, min_cross_section=v_min_cs, method=method
         )
@@ -451,8 +464,9 @@ def block_bootstrap_stress(
     block_length = validate_int(block_length, "block_length", min_value=1)
     n_paths = validate_int(n_paths, "n_paths", min_value=50)
     periods_per_year = validate_int(periods_per_year, "periods_per_year", min_value=1)
+    seed = validate_int(seed, "seed", min_value=0)
 
-    ret_sorted = validate_and_sort_time_series(returns, "returns")
+    ret_sorted = validate_and_sort_time_series(returns, "returns", expected_type="series")
     raw = ret_sorted.to_numpy(dtype=np.float64, copy=False)
     if np.isinf(raw).any():
         raise ValueError("Parameter 'returns' must not contain infinite values.")
@@ -571,7 +585,7 @@ def deflated_sharpe_ratio(
     if trial_sharpe_std is not None:
         trial_sharpe_std = validate_float(trial_sharpe_std, "trial_sharpe_std", min_exclusive=0.0)
     if isinstance(returns, pd.Series):
-        returns = validate_and_sort_time_series(returns, "returns")
+        returns = validate_and_sort_time_series(returns, "returns", expected_type="series")
     raw_arr = np.asarray(returns)
     if raw_arr.dtype == np.bool_ or np.iscomplexobj(raw_arr):
         raise TypeError(f"Parameter 'returns' must have a real numeric dtype, got {raw_arr.dtype}.")
@@ -668,7 +682,7 @@ def probability_of_backtest_overfitting(
         raise ValueError("n_partitions must be an even integer >= 4")
     periods_per_year = validate_int(periods_per_year, "periods_per_year", min_value=1)
     max_pbo = validate_float(max_pbo, "max_pbo", min_value=0.0, max_inclusive=1.0)
-    sr_sorted = validate_and_sort_time_series(strategy_returns, "strategy_returns")
+    sr_sorted = validate_and_sort_time_series(strategy_returns, "strategy_returns", expected_type="dataframe")
     clean = sr_sorted.replace([np.inf, -np.inf], np.nan).dropna(how="any")
     t_len, m = clean.shape
     if m < 2:

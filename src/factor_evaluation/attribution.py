@@ -36,18 +36,6 @@ class PureFactorReturnResult:
     n_dates: int
 
 
-@dataclass(frozen=True, slots=True)
-class FactorCrowdingResult:
-    """Time-series factor crowding diagnostics (activity spread & co-movement)."""
-
-    crowding_score: pd.Series
-    turnover_spread_z: pd.Series
-    top_comovement_z: pd.Series
-    is_crowded: pd.Series
-    mean_crowding_score: float
-    max_crowding_score: float
-    crowded_fraction: float
-    crowding_threshold: float
 
 
 def _zscore_1d(x: np.ndarray) -> np.ndarray:
@@ -98,18 +86,18 @@ def pure_factor_returns(
     ridge = validate_float(ridge, "ridge", min_value=0.0)
     periods_per_year = validate_int(periods_per_year, "periods_per_year", min_value=1)
     min_cross_section = validate_int(min_cross_section, "min_cross_section", min_value=2)
-    factor = validate_and_sort_time_series(factor, "factor", allow_inf=True)
-    forward_returns = validate_and_sort_time_series(forward_returns, "forward_returns")
+    factor = validate_and_sort_time_series(factor, "factor", allow_inf=True, expected_type="dataframe")
+    forward_returns = validate_and_sort_time_series(forward_returns, "forward_returns", expected_type="dataframe")
     style_exposures = style_exposures or {}
     style_names = list(style_exposures.keys())
     style_exposures = {
-        s_name: validate_and_sort_time_series(s_df, f"style_exposures[{s_name!r}]")
+        s_name: validate_and_sort_time_series(s_df, f"style_exposures[{s_name!r}]", expected_type="dataframe")
         for s_name, s_df in style_exposures.items()
     }
     if eligible is not None:
         validate_unique_axes(eligible, "eligible")
     if weights is not None:
-        weights = validate_and_sort_time_series(weights, "weights")
+        weights = validate_and_sort_time_series(weights, "weights", expected_type="dataframe")
 
     common_dates = factor.index.intersection(forward_returns.index)
     common_assets = factor.columns.intersection(forward_returns.columns)
@@ -259,162 +247,8 @@ def pure_factor_returns(
     )
 
 
-def factor_crowding_metrics(
-    factor: pd.DataFrame,
-    *,
-    activity: pd.DataFrame | None = None,
-    returns: pd.DataFrame | None = None,
-    eligible: pd.DataFrame | None = None,
-    top_quantile: float = 0.20,
-    z_window: int = 126,
-    crowding_threshold: float = 1.5,
-    min_cross_section: int = 20,
-) -> FactorCrowdingResult:
-    """Compute causal time-series factor crowding diagnostics.
-
-    Combines two structural crowding signals strictly using past information:
-    1. **Activity/Turnover Spread**: log-ratio of mean trading activity (e.g. turnover
-       or dollar volume) in the top quantile vs the bottom quantile, standardized by its
-       trailing rolling window.
-    2. **Top-Quantile Co-Movement**: ratio of portfolio variance of the top-quantile
-       basket to the mean individual variance (equivalent to average pairwise
-       correlation / dispersion collapse), standardized by its trailing rolling window.
-    """
-    top_quantile = validate_float(top_quantile, "top_quantile", min_value=0.05, max_inclusive=0.45)
-    crowding_threshold = validate_float(crowding_threshold, "crowding_threshold")
-    if activity is None and returns is None:
-        raise ValueError("At least one of activity or returns must be provided")
-    z_window = validate_int(z_window, "z_window", min_value=2)
-    min_cross_section = validate_int(min_cross_section, "min_cross_section", min_value=2)
-    factor = validate_and_sort_time_series(factor, "factor")
-    if activity is not None:
-        activity = validate_and_sort_time_series(activity, "activity")
-    if returns is not None:
-        returns = validate_and_sort_time_series(returns, "returns")
-    if eligible is not None:
-        validate_unique_axes(eligible, "eligible")
-
-    common_dates = factor.index
-    common_assets = factor.columns
-    if activity is not None:
-        common_dates = common_dates.intersection(activity.index)
-        common_assets = common_assets.intersection(activity.columns)
-    if returns is not None:
-        common_dates = common_dates.intersection(returns.index)
-        common_assets = common_assets.intersection(returns.columns)
-    if eligible is not None:
-        common_dates = common_dates.intersection(eligible.index)
-        common_assets = common_assets.intersection(eligible.columns)
-    common_dates = common_dates.sort_values()
-    if len(common_dates) == 0 or len(common_assets) == 0:
-        raise ValueError("No overlapping dates or assets for factor_crowding_metrics")
-
-    f_arr = factor.reindex(index=common_dates, columns=common_assets).to_numpy(dtype=np.float64)
-    act_arr = (
-        activity.reindex(index=common_dates, columns=common_assets).to_numpy(dtype=np.float64)
-        if activity is not None
-        else None
-    )
-    ret_arr = (
-        returns.reindex(index=common_dates, columns=common_assets).to_numpy(dtype=np.float64)
-        if returns is not None
-        else None
-    )
-    elig_arr = (
-        validate_and_reindex_eligible(eligible, common_dates, common_assets, "eligible")
-        if eligible is not None
-        else np.ones((len(common_dates), len(common_assets)), dtype=bool)
-    )
-
-    t_len = len(common_dates)
-    raw_turn_spread = np.full(t_len, np.nan, dtype=np.float64)
-    raw_comove = np.full(t_len, np.nan, dtype=np.float64)
-    comove_lookback = 20
-
-    for t in range(t_len):
-        mask = elig_arr[t] & np.isfinite(f_arr[t])
-        if int(np.sum(mask)) < min_cross_section:
-            continue
-        idx = np.flatnonzero(mask)
-        vals = f_arr[t, idx]
-        q_hi = float(np.quantile(vals, 1.0 - top_quantile))
-        q_lo = float(np.quantile(vals, top_quantile))
-        if q_hi > q_lo:
-            top_idx = idx[vals >= q_hi]
-            bot_idx = idx[vals <= q_lo]
-        else:
-            # Massive tie spans both quantile cutoffs: enforce strictly disjoint tails.
-            top_cand = idx[vals > q_hi]
-            bot_cand = idx[vals <= q_lo]
-            if top_cand.size >= 3 and bot_cand.size >= 3:
-                top_idx, bot_idx = top_cand, bot_cand
-            else:
-                top_cand2 = idx[vals >= q_hi]
-                bot_cand2 = idx[vals < q_lo]
-                if top_cand2.size >= 3 and bot_cand2.size >= 3:
-                    top_idx, bot_idx = top_cand2, bot_cand2
-                else:
-                    continue
-
-        if act_arr is not None and top_idx.size >= 3 and bot_idx.size >= 3:
-            a_top = act_arr[t, top_idx]
-            a_bot = act_arr[t, bot_idx]
-            a_top = a_top[np.isfinite(a_top) & (a_top > 0.0)]
-            a_bot = a_bot[np.isfinite(a_bot) & (a_bot > 0.0)]
-            if a_top.size >= 3 and a_bot.size >= 3:
-                raw_turn_spread[t] = float(np.log(np.mean(a_top) / np.mean(a_bot)))
-
-        if ret_arr is not None and t >= comove_lookback - 1 and top_idx.size >= 4:
-            sub = ret_arr[t - comove_lookback + 1 : t + 1, top_idx]
-            # Keep assets with all finite returns in window
-            good = np.all(np.isfinite(sub), axis=0)
-            if int(np.sum(good)) >= 4:
-                sub_g = sub[:, good]
-                # Cross-sectional co-movement = Var(equal-weight basket) / mean(Var(asset_i))
-                basket = np.mean(sub_g, axis=1)
-                var_basket = float(np.var(basket, ddof=1))
-                mean_var_i = float(np.mean(np.var(sub_g, axis=0, ddof=1)))
-                if mean_var_i > 1e-12:
-                    raw_comove[t] = float(np.clip(var_basket / mean_var_i, 0.0, 1.0))
-
-    def _rolling_z(raw: np.ndarray) -> pd.Series:
-        s = pd.Series(raw, index=common_dates)
-        s_past = s.shift(1)
-        min_p = min(z_window, max(20, z_window // 4))
-        mu = s_past.rolling(z_window, min_periods=min_p).mean()
-        sd = s_past.rolling(z_window, min_periods=min_p).std(ddof=1)
-        z = (s - mu) / sd.replace(0.0, np.nan)
-        return z
-
-    turn_z = _rolling_z(raw_turn_spread).rename("turnover_spread_z")
-    comove_z = _rolling_z(raw_comove).rename("top_comovement_z")
-
-    components = [c for c in (turn_z, comove_z) if c.notna().any()]
-    if len(components) == 2:
-        score = pd.concat(components, axis=1).mean(axis=1).rename("crowding_score")
-    elif len(components) == 1:
-        score = components[0].rename("crowding_score")
-    else:
-        score = pd.Series(np.nan, index=common_dates, name="crowding_score")
-
-    is_crowded = (score >= crowding_threshold).fillna(False).rename("is_crowded")
-    valid = score.dropna()
-
-    return FactorCrowdingResult(
-        crowding_score=score,
-        turnover_spread_z=turn_z,
-        top_comovement_z=comove_z,
-        is_crowded=is_crowded,
-        mean_crowding_score=float(valid.mean()) if len(valid) > 0 else 0.0,
-        max_crowding_score=float(valid.max()) if len(valid) > 0 else 0.0,
-        crowded_fraction=float(is_crowded.mean()) if len(is_crowded) > 0 else 0.0,
-        crowding_threshold=crowding_threshold,
-    )
-
 
 __all__ = [
-    "FactorCrowdingResult",
     "PureFactorReturnResult",
-    "factor_crowding_metrics",
     "pure_factor_returns",
 ]

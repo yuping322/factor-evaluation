@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import numpy as np
 import pandas as pd
-import pytest
 
 import factor_evaluation as fe
 
@@ -30,10 +29,6 @@ def test_end_to_end_v1_factor_pipeline() -> None:
         + rng.normal(0.0, 0.015, (len(dates), len(assets)))
     )
     close = pd.DataFrame(100.0 * np.cumprod(1.0 + daily_ret, axis=0), index=dates, columns=assets)
-    ret_df = close.pct_change().fillna(0.0)
-    activity = pd.DataFrame(
-        np.exp(rng.normal(0.0, 0.3, (len(dates), len(assets)))), index=dates, columns=assets
-    )
     elig = pd.DataFrame(True, index=dates, columns=assets)
 
     f1 = pd.DataFrame(alpha1, index=dates, columns=assets)
@@ -51,23 +46,10 @@ def test_end_to_end_v1_factor_pipeline() -> None:
     )
     assert adm_dup.admitted is False and adm_dup.route == "REJECT"
 
-    # 2. Orthogonalization & cluster-capped weights
-    orth = fe.orthogonalize_factors({"alpha1": f1, "alpha2": f2}, eligible=elig, method="symmetric")
-    assert orth.mean_abs_corr_after < 0.05
-    with pytest.warns(DeprecationWarning, match="alpha_governor.allocator.weights"):
-        cw = fe.cluster_capped_weights(
-            {"alpha1": 0.7, "alpha2": 0.3},
-            {"alpha1": "MICRO", "alpha2": "FLOW"},
-            max_cluster_weight=0.60,
-        )
-    assert abs(sum(cw.factor_weights.values()) - 1.0) < 1e-9
-    assert cw.cluster_weights["MICRO"] <= 0.60 + 1e-9
-
-    # 3. Pure alpha attribution & crowding
-    composite = (
-        cw.factor_weights["alpha1"] * orth.factors["alpha1"]
-        + cw.factor_weights["alpha2"] * orth.factors["alpha2"]
-    )
+    # 2. Pure cross-sectional correlation & pure alpha attribution
+    corr = fe.factor_correlation_matrix({"alpha1": f1, "alpha2": f2}, eligible=elig)
+    assert corr.correlation_matrix.shape == (2, 2)
+    composite = 0.5 * f1 + 0.5 * f2
     fwd20 = close.shift(-20) / close - 1.0
     pfr = fe.pure_factor_returns(
         composite.iloc[::20],
@@ -77,22 +59,6 @@ def test_end_to_end_v1_factor_pipeline() -> None:
         periods_per_year=12,
     )
     assert pfr.pure_t_stat > 2.0
-
-    crowd = fe.factor_crowding_metrics(
-        composite, activity=activity, returns=ret_df, eligible=elig, z_window=60
-    )
-    assert 0.0 <= crowd.crowded_fraction <= 1.0
-
-    # 4. Causal governance + DSR + Bootstrap
-    ic_df = pd.DataFrame(
-        {
-            "alpha1": f1.iloc[::20].rank(axis=1).corrwith(fwd20.iloc[::20].rank(axis=1), axis=1),
-            "alpha2": f2.iloc[::20].rank(axis=1).corrwith(fwd20.iloc[::20].rank(axis=1), axis=1),
-        }
-    ).fillna(0.0)
-    with pytest.warns(DeprecationWarning, match="alpha_governor.allocator.weights"):
-        w_gov = fe.shrunk_ir_weights(ic_df, lag=1, min_weight=0.2, max_weight=0.8)
-    assert np.allclose(w_gov.sum(axis=1).to_numpy(), 1.0, atol=1e-9)
 
     strat_ret = pd.Series(rng.normal(0.0028, 0.008, len(dates)), index=dates)
     dsr = fe.deflated_sharpe_ratio(strat_ret, num_trials=10)

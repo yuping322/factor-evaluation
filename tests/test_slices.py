@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import numpy as np
 import pandas as pd
-import pytest
 
 import factor_evaluation as fe
 
@@ -101,20 +100,3 @@ def test_compare_slices_welch_for_disjoint_regimes() -> None:
     assert float(comp["p_value"]) < 1e-6
 
 
-def test_dynamic_effectiveness_gate_strictly_causal_and_validates_lag() -> None:
-    dates = pd.bdate_range("2021-01-01", periods=40)
-    ic = pd.Series([0.05] * 20 + [-0.08] * 20, index=dates)
-
-    gate = fe.dynamic_effectiveness_gate(ic, window=6, min_periods=3, lag=1, threshold=0.0)
-    assert bool(gate.iloc[19]) is True
-    assert bool(gate.iloc[20]) is True  # lag=1 means day 20 still sees days 14..19 (all +0.05)
-    assert bool(gate.iloc[30]) is False
-
-    # Perturbing ic[t] must NOT affect gate[t]
-    ic_pert = ic.copy()
-    ic_pert.iloc[20:] = 0.99
-    gate_pert = fe.dynamic_effectiveness_gate(ic_pert, window=6, min_periods=3, lag=1, threshold=0.0)
-    pd.testing.assert_series_equal(gate.iloc[:21], gate_pert.iloc[:21])
-
-    with pytest.raises(ValueError, match="lag"):
-        fe.dynamic_effectiveness_gate(ic, lag=0)

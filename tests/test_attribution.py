@@ -47,32 +47,3 @@ def test_pure_factor_returns_strips_style_beta() -> None:
     assert res_alpha.pure_sharpe > 2.0
 
 
-def test_factor_crowding_detects_spike() -> None:
-    rng = np.random.default_rng(19)
-    dates = pd.bdate_range("2020-01-01", periods=200)
-    assets = [f"S{i:03d}" for i in range(50)]
-
-    factor = pd.DataFrame(rng.standard_normal((len(dates), len(assets))), index=dates, columns=assets)
-    activity = pd.DataFrame(
-        np.exp(rng.normal(0.0, 0.2, (len(dates), len(assets)))),
-        index=dates,
-        columns=assets,
-    )
-    returns = pd.DataFrame(
-        rng.normal(0.0, 0.02, (len(dates), len(assets))),
-        index=dates,
-        columns=assets,
-    )
-    # Inject a crowding episode in the last 25 days: top-quantile assets surge in activity & co-move
-    common_shock = rng.normal(0.0, 0.05, 25)
-    for idx_t in range(175, 200):
-        top_mask = factor.iloc[idx_t] >= factor.iloc[idx_t].quantile(0.8)
-        activity.iloc[idx_t, top_mask.to_numpy()] *= 4.0
-        returns.iloc[idx_t, top_mask.to_numpy()] = common_shock[idx_t - 175] + rng.normal(
-            0.0, 0.002, int(top_mask.sum())
-        )
-
-    res = fe.factor_crowding_metrics(factor, activity=activity, returns=returns, z_window=100)
-    assert res.crowding_score.iloc[-1] > 1.5
-    assert bool(res.is_crowded.iloc[-1]) is True
-    assert res.max_crowding_score > 1.5

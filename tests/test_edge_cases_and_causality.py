@@ -51,19 +51,13 @@ def test_degenerate_inputs_do_not_crash() -> None:
     )
     assert r.correlation_matrix.shape == (4, 4)
     assert fe.factor_correlation_matrix({"a": f_norm, "b": f_const}, eligible=elig_false).n_dates == 0
-    assert len(fe.orthogonalize_factors({"a": f_norm, "b": f_const}, eligible=elig_true).factors) == 2
-    assert len(fe.cluster_deduplicate({"a": f_norm, "b": f_const, "c": f_nan}, eligible=elig_true).kept_factors) >= 1
 
     assert fe.pure_factor_returns(f_nan, ret, style_exposures={"s": f_const}, eligible=elig_true).n_dates == 0
     assert fe.pure_factor_returns(f_const, ret, style_exposures={"s": f_norm}, eligible=elig_true).n_dates == 0
     f_style_indep = pd.DataFrame(rng.standard_normal((80, 30)), index=dates, columns=assets)
     assert fe.pure_factor_returns(f_inf, ret, style_exposures={"s": f_style_indep}, eligible=elig_true).n_dates > 50
 
-    assert fe.factor_crowding_metrics(f_nan, activity=close, returns=ret, eligible=elig_true).crowded_fraction == 0.0
-    assert fe.factor_crowding_metrics(f_norm, activity=close, returns=ret, eligible=elig_false).crowded_fraction == 0.0
 
-    assert fe.evaluate_factor_lifecycle(pd.Series(dtype=float)).current_state == "WATCHLIST"
-    assert fe.evaluate_factor_lifecycle(pd.Series(0.0, index=dates)).current_state == "WATCHLIST"
     assert fe.audit_factor_admission("nan_fac", f_nan, close, eligible=elig_true).admitted is False
     assert fe.audit_factor_admission("const_fac", f_const, close, eligible=elig_true).admitted is False
     assert fe.audit_factor_admission("false_elig", f_norm, close, eligible=elig_false).admitted is False
@@ -73,22 +67,14 @@ def test_degenerate_inputs_do_not_crash() -> None:
 
 
 def test_strict_causality_under_future_perturbation() -> None:
+    from factor_evaluation.admission import _evaluate_factor_lifecycle
+
     rng = np.random.default_rng(456)
     dates = pd.bdate_range("2020-01-01", periods=300)
-    assets = [f"A{i:02d}" for i in range(30)]
 
     ic_s = pd.Series(rng.normal(0.03, 0.04, 300), index=dates)
     ic_s_mod = ic_s.copy()
     ic_s_mod.iloc[-30:] = -5.0
-    lc1 = fe.evaluate_factor_lifecycle(ic_s)
-    lc2 = fe.evaluate_factor_lifecycle(ic_s_mod)
+    lc1 = _evaluate_factor_lifecycle(ic_s)
+    lc2 = _evaluate_factor_lifecycle(ic_s_mod)
     pd.testing.assert_series_equal(lc1.state_history.iloc[:-30], lc2.state_history.iloc[:-30])
-
-    f_big = pd.DataFrame(rng.standard_normal((200, 30)), index=dates[:200], columns=assets)
-    act_big = pd.DataFrame(np.exp(rng.normal(0, 0.3, (200, 30))), index=dates[:200], columns=assets)
-    ret_big = pd.DataFrame(rng.normal(0, 0.02, (200, 30)), index=dates[:200], columns=assets)
-    act_mod = act_big.copy()
-    act_mod.iloc[-20:] *= 100.0
-    c1 = fe.factor_crowding_metrics(f_big, activity=act_big, returns=ret_big, z_window=60)
-    c2 = fe.factor_crowding_metrics(f_big, activity=act_mod, returns=ret_big, z_window=60)
-    pd.testing.assert_series_equal(c1.crowding_score.iloc[:-20], c2.crowding_score.iloc[:-20])

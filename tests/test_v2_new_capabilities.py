@@ -6,7 +6,6 @@ import math
 
 import numpy as np
 import pandas as pd
-import pytest
 
 import factor_evaluation as fe
 
@@ -98,11 +97,9 @@ def test_long_short_neutralization_audit_purged_split_and_tail_corr() -> None:
     assert lsa.spread_mean > 0.0
     assert math.isclose(lsa.long_share + lsa.short_share, 1.0, rel_tol=1e-9)
 
-    ind = _panel(np.tile(["A", "B", "C", "D", "E"], (60, 5)), dates)
     cap = _panel(np.exp(np.linspace(0.0, 2.0, 25))[None, :].repeat(60, axis=0), dates)
     raw = fac + 2.0 * np.log(cap)
-    resid, _ = fe.neutralize_cross_section(raw, eligible=elig, industry=ind, market_cap=cap)
-    naud = fe.neutralization_audit(raw, resid, {"log_cap": np.log(cap)}, eligible=elig)
+    naud = fe.neutralization_audit(raw, fac, {"log_cap": np.log(cap)}, eligible=elig)
     assert naud.max_abs_corr_after < 0.05
     assert naud.passes is True
 
@@ -117,10 +114,7 @@ def test_long_short_neutralization_audit_purged_split_and_tail_corr() -> None:
     tc = fe.tail_crash_correlation(a, b, market_returns=mkt, tail_quantile=0.10, min_tail_obs=5)
     assert math.isclose(tc["tail_corr"], 1.0, rel_tol=1e-9)
 
-    # cluster_deduplicate(mode='ic_series')
-    ic_df = pd.DataFrame({"x1": mkt, "x2": mkt * 0.99 + 1e-4, "y": rng.normal(size=100)})
-    dedup = fe.cluster_deduplicate(ic_df, mode="ic_series", corr_threshold=0.80, method="pearson")
-    assert set(dedup.kept_factors) == {"x1", "y"}
+
 
 
 def test_portfolios_constraints_benchmarks_and_extended_summary() -> None:
@@ -216,15 +210,3 @@ def test_portfolios_constraints_benchmarks_and_extended_summary() -> None:
     assert len(stress) == 4
 
 
-def test_deprecation_warnings_on_migrated_helpers() -> None:
-    dates = pd.bdate_range("2020-01-01", periods=20)
-    ic_df = pd.DataFrame({"a": 0.05, "b": 0.02, "c": 0.01}, index=dates)
-    with pytest.warns(DeprecationWarning, match="alpha_governor.allocator.weights"):
-        fe.shrunk_ir_weights(ic_df, max_weight=0.5, min_weight=0.1, lag=1)
-
-    with pytest.warns(DeprecationWarning, match="alpha_governor.allocator.weights"):
-        fe.cluster_capped_weights(
-            {"a": 0.8, "b": 0.1, "c": 0.1},
-            {"a": "c1", "b": "c2", "c": "c3"},
-            max_cluster_weight=0.5,
-        )

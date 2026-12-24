@@ -18,11 +18,11 @@ from factor_evaluation._validate import (
 )
 from factor_evaluation.admission import (
     _build_mtm_returns,
+    _evaluate_factor_lifecycle,
     audit_factor_admission,
-    evaluate_factor_lifecycle,
 )
-from factor_evaluation.attribution import factor_crowding_metrics, pure_factor_returns
-from factor_evaluation.orthogonality import factor_correlation_matrix, orthogonalize_factors
+from factor_evaluation.attribution import pure_factor_returns
+from factor_evaluation.orthogonality import factor_correlation_matrix
 from factor_evaluation.overfit import (
     block_bootstrap_stress,
     deflated_sharpe_ratio,
@@ -33,14 +33,8 @@ from factor_evaluation.research import (
     ablation_compare,
     capacity_stress,
     discrete_half_life,
-    neutralize_cross_section,
 )
-from factor_evaluation.screening import (
-    ScreeningConfig,
-    apply_screening_gates,
-    evaluate_factor_robustness,
-)
-from factor_evaluation.slices import compare_slices, dynamic_effectiveness_gate
+from factor_evaluation.slices import compare_slices
 
 
 def _wide(arr: np.ndarray, dates: pd.DatetimeIndex, prefix: str = "S") -> pd.DataFrame:
@@ -122,31 +116,6 @@ def test_defect_03_25_pure_factor_returns_collinear_and_constant() -> None:
     assert math.isinf(res_const.pure_t_stat) and res_const.pure_t_stat > 0.0
 
 
-def test_defect_04_05_orthogonality_min_obs_and_collinear_lowdin() -> None:
-    dates = pd.bdate_range("2024-01-02", periods=5)
-    cols = ["A", "B", "C", "D"]
-    # 3 factors x 4 stocks is valid under k + 1 (#4)
-    f1 = pd.DataFrame([[1.0, 2.0, 3.0, 4.0]] * 5, index=dates, columns=cols)
-    f2 = pd.DataFrame([[1.0, 4.0, 2.0, 3.0]] * 5, index=dates, columns=cols)
-    f3 = pd.DataFrame([[3.0, 1.0, 4.0, 2.0]] * 5, index=dates, columns=cols)
-    res_ok = orthogonalize_factors(
-        {"f1": f1, "f2": f2, "f3": f3},
-        method="symmetric",
-        rank_transform=False,
-        min_cross_section=4,
-    )
-    assert not res_ok.factors["f1"].isna().all().all()
-    assert res_ok.mean_abs_corr_after < 1e-10
-
-    # Collinear pair in Löwdin symmetric orthogonalization must return NaN (#5)
-    res_col = orthogonalize_factors(
-        {"f1": f1, "f2": f1 * 2.0 + 3.0},
-        method="symmetric",
-        rank_transform=False,
-        min_cross_section=4,
-    )
-    assert res_col.factors["f1"].isna().all().all()
-    assert math.isnan(res_col.mean_abs_corr_after)
 
 
 def test_defect_06_07_27_placebo_no_zerofill_symmetric_cost_pit_elig() -> None:
@@ -268,12 +237,12 @@ def test_defect_12_13_14_30_31_32_admission() -> None:
 
     # Lifecycle warmup guard (#31): must stay WATCHLIST before full watchlist_months
     ic_good = pd.Series(0.05, index=pd.bdate_range("2020-01-01", periods=60))
-    lc = evaluate_factor_lifecycle(ic_good, watchlist_months=6, retire_months=12, periods_per_month=21)
+    lc = _evaluate_factor_lifecycle(ic_good, watchlist_months=6, retire_months=12, periods_per_month=21)
     assert (lc.state_history == "WATCHLIST").all()
 
     # settle_lag shifts IC causally (#31)
     ic_jump = pd.Series([0.05] * 252 + [-0.50] * 10, index=pd.bdate_range("2020-01-01", periods=262))
-    lc_settled = evaluate_factor_lifecycle(ic_jump, watchlist_months=12, retire_months=24, settle_lag=10)
+    lc_settled = _evaluate_factor_lifecycle(ic_jump, watchlist_months=12, retire_months=24, settle_lag=10)
     assert lc_settled.current_state == "ACTIVE"
 
     # Full-calendar close shift (#32): trimming factor start/end must not wipe return shifted across boundary
@@ -349,66 +318,9 @@ def test_defect_15_16_33_slices_student_t_gap_and_lag() -> None:
     )
     assert cmp_p.reason == "IC_GAP"
 
-    # lag < entry_shift + horizon rejected (#16)
-    s = pd.Series(0.02, index=dates_a)
-    with pytest.raises(ValueError, match="entry_shift \\+ horizon"):
-        dynamic_effectiveness_gate(s, lag=2, entry_shift=1, horizon=2)
-
-
-def test_defect_17_18_19_28_29_34_40_screening() -> None:
-    # NaN thresholds rejected (#28)
-    with pytest.raises(ValueError, match="finite"):
-        ScreeningConfig(min_loyo_mean_ic=math.nan)
-    with pytest.raises(ValueError, match="finite"):
-        ScreeningConfig(min_split_ic=math.nan)
-
-    # autocorr_1d out of [-1, 1] rejected (#40)
-    idx = pd.bdate_range("2018-01-02", end="2026-12-15")
-    s = pd.Series(0.03, index=idx)
-    with pytest.raises(ValueError, match="autocorr_1d"):
-        evaluate_factor_robustness(s, factor_name="bad_ac", autocorr_1d=1.5)
-
-    # Internal gap triggers IC_GAP before dropping NaNs (#17)
-    rng = np.random.default_rng(3)
-    s_gap = pd.Series(rng.normal(0.03, 0.05, size=len(idx)), index=idx)
-    s_gap.iloc[100] = math.nan
-    rec_gap = evaluate_factor_robustness(s_gap, factor_name="gapped")
-    assert rec_gap.nw_reason == "IC_GAP"
-    assert math.isnan(rec_gap.disc_nw_t)
-
-    # Single-day year stub must not count toward n_years (#18)
-    short_idx = pd.DatetimeIndex(list(pd.bdate_range("2020-01-02", periods=100)) + [pd.Timestamp("2021-01-04")])
-    rec_stub = evaluate_factor_robustness(pd.Series(rng.normal(0.03, 0.04, len(short_idx)), index=short_idx), factor_name="stub")
-    assert rec_stub.n_years == 1
-
-    # <20 discovery dates refuses full-sample direction fallback (#29)
-    idx_late = pd.bdate_range("2022-12-20", periods=100)
-    rec_late = evaluate_factor_robustness(pd.Series(rng.normal(0.05, 0.02, 100), index=idx_late), factor_name="late")
-    assert rec_late.direction == 0
-    assert rec_late.direction_reason == "INSUFFICIENT_DISCOVERY"
-    df_late = apply_screening_gates([rec_late])
-    assert "INSUFFICIENT_DISCOVERY" in df_late.loc[0, "reject_reasons"]
-
-    # Discovery-only gating (#19): noisy discovery + huge OOS spike must fail LOW_NW_T/FDR
-    vals = rng.normal(0.0, 0.05, size=len(idx))
-    vals[idx >= pd.Timestamp("2023-01-01")] = rng.normal(0.25, 0.02, size=int((idx >= pd.Timestamp("2023-01-01")).sum()))
-    rec_oos_spike = evaluate_factor_robustness(pd.Series(vals, index=idx), factor_name="oos_spike")
-    df_oos = apply_screening_gates([rec_oos_spike])
-    assert df_oos.loc[0, "status"] == "REJECT"
-    assert "LOW_NW_T" in df_oos.loc[0, "reject_reasons"]
 
 
 def test_defect_21_22_37_38_research() -> None:
-    # Constant large market cap 1e10 -> DEGENERATE_EXPOSURE (#21)
-    dates = pd.bdate_range("2024-01-02", periods=3)
-    cols = [f"S{i:02d}" for i in range(10)]
-    fac = pd.DataFrame(np.tile(np.arange(10.0), (3, 1)), index=dates, columns=cols)
-    elig = pd.DataFrame(True, index=dates, columns=cols)
-    ind = pd.DataFrame([["A", "A", "A", "A", "A", "B", "B", "B", "B", "B"]] * 3, index=dates, columns=cols)
-    cap = pd.DataFrame(1e10, index=dates, columns=cols)
-    _, diag = neutralize_cross_section(fac, eligible=elig, industry=ind, market_cap=cap)
-    assert (diag["reason"] == "DEGENERATE_EXPOSURE").all()
-
     # NON_FINITE_IC preserves initial_ic (#37)
     hl = discrete_half_life({1: 0.08, 2: math.nan, 3: 0.02}, direction=1)
     assert hl.reason == "NON_FINITE_IC"
@@ -470,8 +382,6 @@ def test_defect_24_eligible_nan_rejected_everywhere() -> None:
         factor_correlation_matrix({"a": f, "b": f}, eligible=elig_nan, min_cross_section=5)
     with pytest.raises(TypeError):
         pure_factor_returns(f, r, eligible=elig_nan, min_cross_section=5)
-    with pytest.raises(TypeError):
-        factor_crowding_metrics(f, returns=r, eligible=elig_nan, min_cross_section=5)
     with pytest.raises(TypeError):
         placebo_test(pd.Series(0.001, index=dates), r, elig_nan, dates[:5], n_trials=10)
     close = _wide(100.0 * np.cumprod(1.0 + r.to_numpy(), axis=0), dates)

@@ -854,9 +854,9 @@ def decompose_active_return(
 ) -> dict[str, float]:
     """Decompose total active return (portfolio - market) into pool beta and selection alpha."""
     v_ppy = validate_int(periods_per_year, "periods_per_year", min_value=1)
-    port_s = validate_and_sort_time_series(portfolio_returns, "portfolio_returns")
-    mkt_s = validate_and_sort_time_series(market_returns, "market_returns")
-    pool_s = validate_and_sort_time_series(pool_returns, "pool_returns")
+    port_s = validate_and_sort_time_series(portfolio_returns, "portfolio_returns", expected_type="series")
+    mkt_s = validate_and_sort_time_series(market_returns, "market_returns", expected_type="series")
+    pool_s = validate_and_sort_time_series(pool_returns, "pool_returns", expected_type="series")
     for s_name, s_obj in (
         ("portfolio_returns", port_s),
         ("market_returns", mkt_s),
@@ -932,6 +932,7 @@ def evaluate_rebalance_phases(
     """Evaluate portfolio performance across calendar rebalance start-date phases."""
     from factor_evaluation.performance import summarize_portfolios
 
+    validate_wide_frame_axes(factor, "factor")
     v_h = validate_int(horizon, "horizon", min_value=1)
     v_groups = validate_int(groups, "groups", min_value=2)
     v_dir = validate_direction(direction)
@@ -943,7 +944,16 @@ def evaluate_rebalance_phases(
         else:
             phase_list = sorted({int(round(x)) for x in np.linspace(0, v_h - 1, num=5)})
     else:
-        phase_list = [validate_int(p, "phase", min_value=0) for p in phases]
+        phase_list = []
+        for p in phases:
+            vp = validate_int(p, "phase", min_value=0)
+            if vp >= v_h:
+                raise ValueError(f"Parameter 'phase' must be < horizon ({v_h}), got {vp}.")
+            phase_list.append(vp)
+        if not phase_list:
+            raise ValueError("Parameter 'phases' must be non-empty.")
+        if len(set(phase_list)) != len(phase_list):
+            raise ValueError("Parameter 'phases' must not contain duplicate values.")
 
     rows: list[dict[str, float | int]] = []
     dates = factor.index
@@ -1018,6 +1028,10 @@ def stress_test_portfolios(
     shifts = (validate_int(entry_shift, "entry_shift", min_value=0),) if entry_shifts is None else tuple(
         validate_int(s, "entry_shift", min_value=0) for s in entry_shifts
     )
+    if not shifts:
+        raise ValueError("Parameter 'entry_shifts' must be non-empty.")
+    if not cost_multipliers:
+        raise ValueError("Parameter 'cost_multipliers' must be non-empty.")
 
     rows: list[dict[str, float | int]] = []
     for sh in shifts:
@@ -1168,10 +1182,38 @@ def staggered_factor_portfolios(
 
     base = tranche_results[0]
     num_group_cols = [c for c in GROUPS_COLUMNS if c != "reason"]
-    all_groups = pd.concat([r.groups[num_group_cols] for r in tranche_results], axis=0)
-    avg_groups = all_groups.groupby(level=["date", "group"], sort=True).mean()
+    all_dates = (
+        pd.DatetimeIndex(
+            sorted({d for r in tranche_results for d in r.groups.index.get_level_values("date").unique()})
+        )
+    )
+    all_group_ids = pd.Index(range(1, int(groups) + 1), dtype="int64")
+    full_idx = pd.MultiIndex.from_product([all_dates, all_group_ids], names=["date", "group"])
+
+    # Each tranche is a fixed 1/K capital sleeve: before a tranche's start date it sits in
+    # 100% cash (0 return, 0 fee, 0 turnover, cash_weight=1.0) so staggered entry fees sum
+    # to exactly 1.0x rather than H_K = 1 + 1/2 + ... + 1/K.
+    aligned_tranches: list[pd.DataFrame] = []
+    aligned_reasons: list[pd.Series] = []
+    zero_fill_cols = [
+        c
+        for c in num_group_cols
+        if c not in ("gross_nav", "net_nav", "cash_weight")
+    ]
+    for r in tranche_results:
+        r_start = r.groups.index.get_level_values("date").min()
+        df_r = r.groups[num_group_cols].reindex(full_idx)
+        pre_start = df_r.index.get_level_values("date") < r_start
+        if bool(pre_start.any()):
+            df_r.loc[pre_start, zero_fill_cols] = 0.0
+            df_r.loc[pre_start, ["gross_nav", "net_nav", "cash_weight"]] = 1.0
+        aligned_tranches.append(df_r)
+        r_reason = r.groups["reason"].fillna("").reindex(full_idx, fill_value="")
+        aligned_reasons.append(r_reason)
+
+    avg_groups = sum(aligned_tranches) / float(len(aligned_tranches))
     # Propagate terminal tranche failures instead of silently wiping reasons to "".
-    all_reasons = pd.concat([r.groups["reason"].fillna("") for r in tranche_results], axis=0)
+    all_reasons = pd.concat(aligned_reasons, axis=0)
     term_priority = ("MISSING_HELD_RETURN", "INSOLVENT", "TERMINATED")
 
     def _merge_reason(s: pd.Series) -> str:
@@ -1182,14 +1224,22 @@ def staggered_factor_portfolios(
         return ""
 
     merged_reasons = all_reasons.groupby(level=["date", "group"], sort=True).apply(_merge_reason)
-    has_term = merged_reasons.isin(term_priority)
+    merged_reasons_al = merged_reasons.reindex(avg_groups.index).fillna("")
+    raw_avg_gross_nav = avg_groups["gross_nav"].copy()
+    has_term = merged_reasons_al.isin(term_priority)
     if bool(has_term.any()):
         avg_groups.loc[has_term, ["gross_return", "net_return"]] = np.nan
     gross_nav = (1.0 + avg_groups["gross_return"].fillna(0.0)).groupby(level="group").cumprod()
     net_nav = (1.0 + avg_groups["net_return"].fillna(0.0)).groupby(level="group").cumprod()
     avg_groups["gross_nav"] = gross_nav.where(avg_groups["gross_return"].notna(), np.nan)
     avg_groups["net_nav"] = net_nav.where(avg_groups["net_return"].notna(), np.nan)
-    avg_groups["reason"] = merged_reasons.reindex(avg_groups.index).fillna("").astype("string")
+    is_insolvent = merged_reasons_al.eq("INSOLVENT")
+    if bool(is_insolvent.any()):
+        avg_groups.loc[is_insolvent, "net_nav"] = 0.0
+        avg_groups.loc[is_insolvent, "gross_nav"] = (
+            raw_avg_gross_nav.loc[is_insolvent].fillna(0.0).clip(lower=0.0)
+        )
+    avg_groups["reason"] = merged_reasons_al.astype("string")
     avg_groups = avg_groups.reindex(columns=list(GROUPS_COLUMNS))
 
     path_dates = avg_groups.index.get_level_values("date").unique().sort_values()

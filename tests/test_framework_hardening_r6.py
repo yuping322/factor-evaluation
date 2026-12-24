@@ -52,20 +52,7 @@ def test_unified_time_series_index_contract_rejects_duplicates_and_tz() -> None:
         fe.deflated_sharpe_ratio(dup_s, num_trials=10)
     with pytest.raises(ValueError, match="timezone"):
         fe.deflated_sharpe_ratio(tz_s, num_trials=10)
-    with pytest.raises(ValueError, match="duplicate"):
-        fe.evaluate_factor_lifecycle(dup_s)
-    with pytest.raises(ValueError, match="timezone"):
-        fe.evaluate_factor_lifecycle(tz_s)
-    with pytest.raises(ValueError, match="duplicate"):
-        fe.evaluate_factor_robustness(dup_s, factor_name="dup_f")
-    with pytest.raises(ValueError, match="timezone"):
-        fe.evaluate_factor_robustness(tz_s, factor_name="tz_f")
 
-    rec = fe.evaluate_factor_robustness(ic_s, factor_name="a")
-    sdf = fe.apply_screening_gates([rec])
-    dup_mat = pd.DataFrame(np.ones((10, 2)), index=dates[:10], columns=["a", "a"])
-    with pytest.raises(ValueError, match="duplicate"):
-        fe.cluster_and_deduplicate(dup_mat, sdf)
 
 
 def test_pbo_exact_tie_handling_does_not_claim_zero_overfitting() -> None:
@@ -89,19 +76,6 @@ def test_placebo_test_rejects_all_nan_universe_and_uses_phipson_smyth() -> None:
     assert res.p_value_sharpe >= 1.0 / 51.0
 
 
-def test_lifecycle_constant_positive_ic_remains_active_and_causal() -> None:
-    d520 = pd.bdate_range("2020-01-01", periods=520)
-    const_ic = pd.Series(0.05, index=d520)
-    res = fe.evaluate_factor_lifecycle(const_ic)
-    assert res.current_state == "ACTIVE"
-
-    rng = np.random.default_rng(11)
-    ic_full = pd.Series(rng.normal(0.03, 0.04, size=520), index=d520)
-    ic_pert = ic_full.copy()
-    ic_pert.iloc[300:] = -0.50
-    lc1 = fe.evaluate_factor_lifecycle(ic_full.iloc[:300])
-    lc2 = fe.evaluate_factor_lifecycle(ic_pert)
-    assert lc1.state_history.tolist() == lc2.state_history.iloc[:300].tolist()
 
 
 def test_pure_factor_returns_rejects_negative_weights() -> None:
@@ -111,18 +85,6 @@ def test_pure_factor_returns_rejects_negative_weights() -> None:
         fe.pure_factor_returns(factor, fwd, weights=neg_w, eligible=elig)
 
 
-def test_factor_crowding_metrics_strict_causality() -> None:
-    _dates, _syms, factor, _close, _fwd, rets, elig, _ic_s = _make_panel()
-    cm_base = fe.factor_crowding_metrics(
-        factor, returns=rets, eligible=elig, z_window=30, min_cross_section=10
-    )
-    f_spike = factor.copy()
-    f_spike.iloc[80] = f_spike.iloc[80] * 100.0
-    cm_spike = fe.factor_crowding_metrics(
-        f_spike, returns=rets, eligible=elig, z_window=30, min_cross_section=10
-    )
-    past_diff = (cm_base.crowding_score.iloc[:80] - cm_spike.crowding_score.iloc[:80]).abs().max()
-    assert pd.isna(past_diff) or past_diff < 1e-12
 
 
 def test_strict_bool_and_1d_guards_across_framework() -> None:
@@ -145,8 +107,6 @@ def test_strict_bool_and_1d_guards_across_framework() -> None:
     adj32 = fe.adjust_pvalues({"a": np.float32(np.nan), "b": 0.01})
     assert bool(adj32.loc[0, "is_placeholder"]) is True
 
-    with pytest.raises(TypeError):
-        fe.orthogonalize_factors({"a": factor, "b": factor + 0.1}, min_cross_section=True)  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="1 or -1"):
         fe.audit_factor_batch({"a": factor}, close, eligible=elig, directions={"a": True})  # type: ignore[dict-item]
 
@@ -169,10 +129,6 @@ def test_strict_bool_and_1d_guards_across_framework() -> None:
             **ev_kw,
         )
 
-    with pytest.raises(ValueError, match="fdr_method"):
-        fe.ScreeningConfig(fdr_method="BAD")  # type: ignore[arg-type]
-    with pytest.raises(TypeError):
-        fe.ScreeningConfig(nw_lags=True)  # type: ignore[arg-type]
 
 
 def test_all_exported_dataclasses_are_frozen_and_slotted() -> None:
@@ -193,19 +149,9 @@ def test_unified_real_numeric_dtype_contract_rejects_booleans() -> None:
     with pytest.raises(TypeError, match="real numeric|boolean"):
         fe.deflated_sharpe_ratio(np.array([True, False] * 10), num_trials=5)
     with pytest.raises(TypeError, match="real numeric|boolean"):
-        fe.evaluate_factor_lifecycle(bool_s)
-    with pytest.raises(TypeError, match="real numeric|boolean"):
-        fe.evaluate_factor_robustness(bool_s, factor_name="bool_f")
-    with pytest.raises(TypeError, match="real numeric|boolean"):
-        fe.shrunk_ir_weights(bool_df, max_weight=0.6)
-    with pytest.raises(TypeError, match="real numeric|boolean"):
         fe.probability_of_backtest_overfitting(bool_df, n_partitions=4)
     with pytest.raises(TypeError, match="real numeric|boolean"):
-        fe.dynamic_effectiveness_gate(bool_s)
-    with pytest.raises(TypeError, match="real numeric|boolean"):
         fe.parameter_plateau_check([True, False], [0.1, 0.2])  # type: ignore[list-item]
-    with pytest.raises(TypeError, match="real number"):
-        fe.cluster_capped_weights({"a": True, "b": 1.0}, {"a": "c1", "b": "c2"}, max_cluster_weight=0.6)  # type: ignore[dict-item]
 
 
 def test_evaluate_constant_broadcast_large_cross_section_no_fpe() -> None:
@@ -234,20 +180,3 @@ def test_evaluate_constant_broadcast_large_cross_section_no_fpe() -> None:
     assert (res.daily["ic_reason"].dropna() == "CONSTANT_INPUT").all()
 
 
-def test_cluster_and_deduplicate_partial_ic_matrix_no_future_warning() -> None:
-    """Real Full-A regression: factors absent from ic_matrix must not trigger pandas fillna FutureWarning."""
-    dates = pd.date_range("2020-01-02", periods=260, freq="B")
-    rng = np.random.default_rng(7)
-    ic_a = pd.Series(rng.normal(0.03, 0.05, size=len(dates)), index=dates)
-    ic_b = pd.Series(rng.normal(0.02, 0.05, size=len(dates)), index=dates)
-    cfg = fe.ScreeningConfig(min_obs=100, min_years=1)
-    recs = [
-        fe.evaluate_factor_robustness(ic_a, factor_name="f_a", coverage=0.95, config=cfg),
-        fe.evaluate_factor_robustness(ic_b, factor_name="f_b", coverage=0.95, config=cfg),
-        fe.evaluate_factor_robustness(pd.Series(dtype=float), factor_name="f_empty", coverage=0.0, config=cfg),
-    ]
-    screened = fe.apply_screening_gates(recs, config=cfg)
-    ic_mat = pd.DataFrame({"f_a": ic_a, "f_b": ic_b})
-    dedup = fe.cluster_and_deduplicate(ic_mat, screened, corr_threshold=0.7, min_periods=50)
-    assert dedup["is_cluster_rep"].dtype == bool
-    assert not bool(dedup.loc[dedup["factor"] == "f_empty", "is_cluster_rep"].iloc[0])

@@ -600,98 +600,6 @@ def test_conditional_regime_checkpoint_roundtrip_preserves_all_fields() -> None:
             assert v1 == v2, f"Round-trip mismatch on field {f.name}"
 
 
-def test_conditional_regime_adversarial_edge_cases() -> None:
-    import pandas as pd
-
-    from factor_evaluation.conditional import (
-        ConditionalRegimeConfig,
-        evaluate_conditional_regime,
-    )
-
-    dates = pd.bdate_range("2020-01-02", periods=600)
-    rng = np.random.default_rng(123)
-    ic = pd.Series(rng.normal(0.01, 0.04, size=600), index=dates)
-    labels = np.array(["RISK_ON"] * 300 + [None] * 150 + ["RISK_OFF"] * 150, dtype=object)
-    reg = pd.Series(labels, index=dates)
-
-    # None / pd.NA must NOT become "NONE" or "<NA>" off-regime buckets
-    res = evaluate_conditional_regime(
-        "cond_na_guard",
-        ic,
-        reg,
-        target_regimes=["RISK_ON"],
-        config=ConditionalRegimeConfig(permutation_trials=50, random_seed=7),
-    )
-    assert "NONE" not in res.conditional_icir_by_regime
-    assert "<NA>" not in res.conditional_icir_by_regime
-    assert "NAN" not in res.conditional_icir_by_regime
-
-    # Bare string target_regimes must be rejected
-    with pytest.raises(TypeError, match="bare string"):
-        evaluate_conditional_regime("cond_str", ic, reg, target_regimes="RISK_ON")
-
-    # Bool regime_affinity_override must be rejected
-    with pytest.raises(ValueError, match="regime_affinity_override"):
-        evaluate_conditional_regime(
-            "cond_bool_aff", ic, reg, target_regimes=["RISK_ON"], regime_affinity_override=True
-        )
-
-    # Duplicate timestamps must be rejected
-    dup_ic = pd.concat([ic, ic.iloc[:1]])
-    with pytest.raises(ValueError, match="duplicate"):
-        evaluate_conditional_regime("cond_dup", dup_ic, reg, target_regimes=["RISK_ON"])
-
-    dup_reg = pd.concat([reg, reg.iloc[:1]])
-    with pytest.raises(ValueError, match="duplicate"):
-        evaluate_conditional_regime("cond_dup_reg", ic, dup_reg, target_regimes=["RISK_ON"])
-
-    # Invalid config bounds must fail closed
-    with pytest.raises(ValueError):
-        evaluate_conditional_regime(
-            "cond_bad_cfg",
-            ic,
-            reg,
-            target_regimes=["RISK_ON"],
-            config=ConditionalRegimeConfig(permutation_pvalue_max=1.5),
-        )
-    with pytest.raises(TypeError):
-        evaluate_conditional_regime(
-            "cond_bool_cfg",
-            ic,
-            reg,
-            target_regimes=["RISK_ON"],
-            config=ConditionalRegimeConfig(lag_stress_days=True),  # type: ignore[arg-type]
-        )
-
-    # Constant IC across episodes -> all-NaN LOEO slice must emit ZERO RuntimeWarning and fail C3
-    const_ic = pd.Series(0.02, index=dates)
-    ep_labels = np.array(["NEUTRAL"] * 600, dtype=object)
-    for start in (20, 140, 260, 380):
-        ep_labels[start : start + 40] = "RISK_ON"
-    res_const = evaluate_conditional_regime(
-        "cond_const",
-        const_ic,
-        pd.Series(ep_labels, index=dates),
-        target_regimes=["RISK_ON"],
-        config=ConditionalRegimeConfig(permutation_trials=20),
-    )
-    assert np.isnan(res_const.loeo_min_icir)
-    assert not res_const.admitted
-
-    # C5 threshold must equal max(lag_stress_icir_min, retention_floor)
-    strong_ic = pd.Series(rng.normal(0.0, 0.04, size=600), index=dates)
-    strong_ic.iloc[ep_labels == "RISK_ON"] = rng.normal(0.08, 0.04, size=int((ep_labels == "RISK_ON").sum()))
-    cfg_c5 = ConditionalRegimeConfig(
-        lag_stress_icir_min=0.45,
-        lag_stress_retention_min=0.60,
-        permutation_trials=20,
-    )
-    res_c5 = evaluate_conditional_regime(
-        "cond_c5", strong_ic, pd.Series(ep_labels, index=dates), target_regimes=["RISK_ON"], config=cfg_c5
-    )
-    c5_gate = next(g for g in res_c5.gates if g.name == "C5_lag5_stress")
-    expected_thr = max(cfg_c5.lag_stress_icir_min, cfg_c5.lag_stress_retention_min * res_c5.target_icir_oos)
-    assert np.isclose(c5_gate.threshold, expected_thr)
 
 
 def test_export_manifest_fail_closed_and_cli_guards(tmp_path: Path) -> None:
@@ -818,13 +726,9 @@ def test_framework_wide_numeric_and_config_fail_closed() -> None:
     with pytest.raises(TypeError):
         fe.factor_correlation_matrix({"a": bool_df, "b": num_df}, eligible=elig)
     with pytest.raises(TypeError):
-        fe.orthogonalize_factors({"a": bool_df, "b": num_df}, eligible=elig)
-    with pytest.raises(TypeError):
         fe.tail_crash_correlation(bool_s, num_s)
     with pytest.raises(TypeError):
         fe.pure_factor_returns(bool_df, num_df, eligible=elig)
-    with pytest.raises(TypeError):
-        fe.factor_crowding_metrics(bool_df, activity=num_df, eligible=elig)
     with pytest.raises(TypeError):
         fe.circular_shift_placebo(bool_df, num_df, eligible=elig, n_shifts=5)
     with pytest.raises(TypeError):
@@ -835,14 +739,6 @@ def test_framework_wide_numeric_and_config_fail_closed() -> None:
         fe.capacity_stress(pd.DataFrame(), bool_df, capital=1e6, participation_limit=0.05)
 
     # Config dataclasses must fail closed at construction time (__post_init__)
-    with pytest.raises(ValueError):
-        fe.ScreeningConfig(split_date="not-a-date")
-    with pytest.raises(ValueError):
-        fe.ScreeningConfig(recent_start_date="")
-    with pytest.raises(ValueError):
-        fe.ConditionalRegimeConfig(min_active_days=-1)
-    with pytest.raises(ValueError):
-        fe.ConditionalRegimeConfig(permutation_pvalue_max=1.5)
 
 
 def test_admission_existing_library_and_regime_mask_fail_closed() -> None:
@@ -927,9 +823,6 @@ def test_v4_cross_module_input_boundaries_fail_closed() -> None:
     tz_s = pd.Series(bench.to_numpy(), index=dates.tz_localize("UTC"))
     inf_s = bench.copy()
     inf_s.iloc[3] = np.inf
-    dup_dates = pd.DatetimeIndex([dates[0], dates[0], *dates[2:]])
-    dup_df = pd.DataFrame(factor.to_numpy(), index=dup_dates, columns=syms)
-    tz_df = pd.DataFrame(factor.to_numpy(), index=dates.tz_localize("UTC"), columns=syms)
 
     # 1. portfolios.build_pool_benchmarks rejects bool market_cap
     with pytest.raises(TypeError, match="numeric"):
@@ -959,27 +852,10 @@ def test_v4_cross_module_input_boundaries_fail_closed() -> None:
             [], lambda _n: factor, close, eligible=elig, existing_library={"lib": bool_df}
         )
 
-    # 4. orthogonality.cluster_deduplicate(mode="ic_series") rejects bool/dup/tz
-    with pytest.raises(TypeError, match="real numeric"):
-        fe.cluster_deduplicate(bool_df, mode="ic_series")
-    with pytest.raises(ValueError, match="duplicate"):
-        fe.cluster_deduplicate(dup_df, mode="ic_series")
-    with pytest.raises(ValueError, match="timezone-naive"):
-        fe.cluster_deduplicate(tz_df, mode="ic_series")
-
     # 5. research.discrete_half_life rejects bool IC values
     with pytest.raises(TypeError, match="real number"):
         fe.discrete_half_life({1: True, 2: 0.02})  # type: ignore[dict-item]
 
-    # 6. screening.evaluate_factor_robustness validates coverage in [0, 1] and rejects +/-inf autocorr_1d
-    with pytest.raises(TypeError, match="real number"):
-        fe.evaluate_factor_robustness(bench, factor_name="f", coverage=True)  # type: ignore[arg-type]
-    with pytest.raises(ValueError, match="finite"):
-        fe.evaluate_factor_robustness(bench, factor_name="f", coverage=float("nan"))
-    with pytest.raises(ValueError, match="<="):
-        fe.evaluate_factor_robustness(bench, factor_name="f", coverage=1.5)
-    with pytest.raises(ValueError, match="finite or NaN"):
-        fe.evaluate_factor_robustness(bench, factor_name="f", autocorr_1d=float("inf"))
 
 
 def test_v4_cli_rejects_nonstandard_json_and_string_eligible(tmp_path: Path) -> None:
@@ -1048,23 +924,9 @@ def test_v5_container_schema_and_identifier_contracts() -> None:
             participation_limit=0.1,
         )
 
-    # 2. apply_screening_gates & cluster_and_deduplicate missing required columns
-    with pytest.raises(ValueError, match="missing required columns"):
-        fe.apply_screening_gates(pd.DataFrame({"factor": ["f1"]}))
-    with pytest.raises(ValueError, match="missing required columns"):
-        fe.cluster_and_deduplicate(factor, pd.DataFrame({"factor": ["S00"]}), min_periods=5)
-
-    # 3. cluster_deduplicate rejects bool scores
-    with pytest.raises(TypeError, match="real number"):
-        fe.cluster_deduplicate({"a": factor, "b": factor}, scores={"a": True, "b": 1.0}, min_cross_section=5)  # type: ignore[dict-item]
-
     # 4. blank factor_name rejected via SSOT validate_non_empty_str
     with pytest.raises(ValueError, match="non-empty string"):
         fe.audit_factor_admission("   ", factor, close, eligible=elig, primary_horizon=5)
-    with pytest.raises(ValueError, match="non-empty string"):
-        fe.evaluate_conditional_regime("", bench, pd.Series("BULL", index=dates), ["BULL"])
-    with pytest.raises(ValueError, match="non-empty string"):
-        fe.evaluate_factor_robustness(bench, factor_name="  ")
 
     # 5. decompose_active_return rejects returns < -1.0
     with pytest.raises(ValueError, match=">= -1.0"):

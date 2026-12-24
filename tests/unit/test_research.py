@@ -16,7 +16,6 @@ from factor_evaluation.research import (
     capacity_stress,
     discrete_half_life,
     evaluate_horizons,
-    neutralize_cross_section,
     signal_quality,
 )
 
@@ -89,43 +88,6 @@ def test_evaluate_horizons_full_and_common():
     assert comm_1["n_ic"] == comm_5["n_ic"]
 
 
-def test_neutralize_cross_section_ols_and_rank_deficiency():
-    rng = np.random.default_rng(7)
-    days = pd.bdate_range("2024-01-02", periods=3, name="date")
-    syms = pd.Index([f"S{i:02d}" for i in range(12)], name="symbol")
-    elig = pd.DataFrame(True, index=days, columns=syms)
-    ind = pd.DataFrame([["Tech"] * 6 + ["Bank"] * 6] * 3, index=days, columns=syms)
-    cap = pd.DataFrame(
-        np.exp(rng.normal(loc=22.0, scale=1.0, size=(3, 12))), index=days, columns=syms
-    )
-    # Factor = pure linear combination of industry + log(cap) + noise
-    log_cap = np.log(cap)
-    z_cap = log_cap.sub(log_cap.mean(axis=1), axis=0).div(log_cap.std(axis=1, ddof=0), axis=0)
-    fac = (ind == "Tech").astype(float) * 2.0 + z_cap * 1.5 + pd.DataFrame(
-        rng.normal(scale=0.1, size=(3, 12)), index=days, columns=syms
-    )
-
-    # Collinear extra exposure on day 2
-    collinear = (ind == "Tech").astype(float)
-    resid, diag = neutralize_cross_section(
-        fac, eligible=elig, industry=ind, market_cap=cap
-    )
-    assert diag["reason"].isna().all()
-    assert resid.notna().all().all()
-    # Residual mean per day is ~0 and orthogonal to log(cap)
-    for i in range(3):
-        np.testing.assert_allclose(resid.iloc[i].mean(), 0.0, atol=1e-12)
-        np.testing.assert_allclose(np.corrcoef(resid.iloc[i], z_cap.iloc[i])[0, 1], 0.0, atol=1e-12)
-
-    resid_bad, diag_bad = neutralize_cross_section(
-        fac,
-        eligible=elig,
-        industry=ind,
-        market_cap=cap,
-        extra_exposures={"collinear": collinear},
-    )
-    assert (diag_bad["reason"] == "RANK_DEFICIENT").all()
-    assert resid_bad.isna().all().all()
 
 
 def test_ablation_compare_adjust_pvalues_and_capacity_stress():

@@ -11,20 +11,17 @@ deterministically blocked while genuine alpha still passes cleanly.
 
 from __future__ import annotations
 
+from typing import Any
+
 import numpy as np
 import pandas as pd
 import pytest
 
 from factor_evaluation import (
-    ConditionalRegimeConfig,
-    ScreeningConfig,
-    apply_screening_gates,
     audit_factor_admission,
     audit_factor_batch,
     audit_factor_stream,
     audit_pit_truncation_multi_cutoff,
-    evaluate_conditional_regime,
-    evaluate_factor_robustness,
     staggered_factor_portfolios,
 )
 
@@ -394,44 +391,8 @@ def test_p18_dead_last_12m_constant_zero_retired_and_h2_zero() -> None:
     assert {"gate1_coverage", "gate2_predictive_power", "gate5_lifecycle"}.issubset(failed)
 
 
-def test_r2_screening_1day_oos_ghost_rejected() -> None:
-    rng = np.random.default_rng(201)
-    dates = pd.bdate_range("2015-01-05", "2025-12-31")
-    ic = pd.Series(rng.normal(0.025, 0.04, len(dates)), index=dates)
-    oos_mask = dates >= pd.Timestamp("2023-01-01")
-    ic.loc[oos_mask] = np.nan
-    ic.loc[dates[oos_mask][10]] = 0.20
-    rec = evaluate_factor_robustness(ic, factor_name="GHOST_1DAY_OOS", coverage=0.80)
-    screened = apply_screening_gates([rec], config=ScreeningConfig())
-    assert screened.loc[0, "status"] == "REJECT"
-    assert "INSUFFICIENT_OOS" in str(screened.loc[0, "reject_reasons"])
 
 
-def test_r2_conditional_nan_mask_lag_stress_and_horizon_scaling() -> None:
-    t_len = 1500
-    dates = pd.bdate_range("2018-01-02", periods=t_len)
-    reg = pd.Series("NEUTRAL", index=dates)
-    for start in (100, 350, 600, 900, 1200):
-        reg.iloc[start : start + 60] = "RISK_ON"
-    rng = np.random.default_rng(202)
-    ic = pd.Series(rng.normal(0.0, 0.04, t_len), index=dates)
-    for start in (100, 350, 600, 900, 1200):
-        ic.iloc[start : start + 60] = 0.02 + rng.normal(0.0, 0.015, 60)
-        # Mask post-episode crash days as NaN to try to bypass C5 lag stress
-        ic.iloc[start + 60 : start + 68] = np.nan
-    res_nan = evaluate_conditional_regime("COND_NAN_BYPASS", ic, reg, ["RISK_ON"])
-    assert res_nan.admitted is False
-    assert "C5_lag5_stress" in {g.name for g in res_nan.gates if not g.passed}
-
-    # Verify horizon=20 properly scales ICIR by 1/sqrt(20)
-    ic_clean = ic.fillna(0.0)
-    r1 = evaluate_conditional_regime(
-        "H1", ic_clean, reg, ["RISK_ON"], config=ConditionalRegimeConfig(horizon=1, permutation_trials=50)
-    )
-    r20 = evaluate_conditional_regime(
-        "H20", ic_clean, reg, ["RISK_ON"], config=ConditionalRegimeConfig(horizon=20, permutation_trials=50)
-    )
-    assert r20.target_icir_oos == pytest.approx(r1.target_icir_oos / np.sqrt(20.0), rel=1e-6)
 
 
 def test_r2_audit_factor_stream_rejects_duplicate_names() -> None:
@@ -510,45 +471,8 @@ def test_r3_compare_slices_welch_honors_nw_lags() -> None:
     assert res19.p_value > res0.p_value
 
 
-def test_r3_standalone_lifecycle_rejects_nan_dead_tail() -> None:
-    """Standalone evaluate_factor_lifecycle must retire a factor dead (NaN) for >6M."""
-    from factor_evaluation.admission import evaluate_factor_lifecycle
-
-    rng = np.random.default_rng(302)
-    ic = pd.Series(0.08 + rng.normal(0, 0.02, 600), index=pd.bdate_range("2020-01-01", periods=600))
-    ic.iloc[300:] = np.nan
-    lc = evaluate_factor_lifecycle(ic, horizon=1)
-    assert lc.current_state == "RETIRED"
 
 
-def test_r3_collinear_roundoff_guard_across_neutralization_and_orthogonality() -> None:
-    """Collinear factors must produce NaN rather than float64 roundoff noise in Gate7/research/orth."""
-    from factor_evaluation.admission import _neutralize_for_gate7
-    from factor_evaluation.orthogonality import orthogonalize_factors
-    from factor_evaluation.research import neutralize_cross_section
-
-    rng = np.random.default_rng(303)
-    d60 = pd.bdate_range("2021-01-04", periods=60)
-    a60 = [f"S{i:03d}" for i in range(60)]
-    s1 = pd.DataFrame(rng.normal(size=(60, 60)), index=d60, columns=a60)
-    s2 = pd.DataFrame(rng.normal(size=(60, 60)), index=d60, columns=a60)
-    mcap = pd.DataFrame(np.exp(rng.normal(20, 1, (60, 60))), index=d60, columns=a60)
-    ind = pd.DataFrame(np.tile(np.arange(6), (60, 10)).astype(str), index=d60, columns=a60)
-    elig = pd.DataFrame(True, index=d60, columns=a60)
-
-    g7 = _neutralize_for_gate7(s1, elig, style_controls={"s1": s1, "s2": s2}, industry=ind, min_cross_section=10)
-    assert not np.isfinite(g7.to_numpy()).any()
-
-    nc, diag = neutralize_cross_section(s1, eligible=elig, industry=ind, market_cap=mcap, extra_exposures={"s1": s1})
-    assert not np.isfinite(nc.to_numpy()).any()
-    assert (diag["reason"] == "COLLINEAR_RESIDUAL").all()
-
-    orth = orthogonalize_factors(
-        {"a": s1, "b": s2, "col": 0.6 * s1 + 0.4 * s2},
-        method="sequential",
-        rank_transform=False,
-    )
-    assert not np.isfinite(orth.factors["col"].to_numpy()).any()
 
 
 def test_r3_batch_fdr_uses_actual_tradable_pvalues() -> None:
@@ -582,21 +506,6 @@ def test_r3_batch_fdr_uses_actual_tradable_pvalues() -> None:
     assert not bool(row["admitted"])
 
 
-def test_r3_crowding_metrics_disjoint_under_massive_ties() -> None:
-    """factor_crowding_metrics must keep top/bottom tails strictly disjoint under 90% zero ties."""
-    from factor_evaluation.attribution import factor_crowding_metrics
-
-    d180 = pd.bdate_range("2020-01-01", periods=180)
-    a60 = [f"S{i:03d}" for i in range(60)]
-    f_tie = pd.DataFrame(0.0, index=d180, columns=a60)
-    f_tie.iloc[:, :6] = 1.0  # 10% ones, 90% zeros
-    rng = np.random.default_rng(305)
-    act = pd.DataFrame(rng.uniform(0.008, 0.012, (180, 60)), index=d180, columns=a60)
-    act.iloc[:150, :6] = rng.uniform(0.018, 0.022, (150, 6))
-    act.iloc[150:, :6] = 0.20  # Sharp crowding spike strictly in the 10% top tail
-    res = factor_crowding_metrics(f_tie, activity=act, top_quantile=0.20, min_cross_section=10)
-    assert res.turnover_spread_z.iloc[150] > 3.0
-    assert bool(res.is_crowded.iloc[-1]) is True
 
 
 def test_r4_overfit_rejects_non_finite_inf_returns() -> None:
@@ -763,51 +672,8 @@ def test_r5_misaligned_benchmark_raises_value_error() -> None:
         )
 
 
-def test_r5_conditional_c2_enforces_horizon_hac_lags_and_rejects_inf() -> None:
-    """5L + 5G: conditional C2 must use max(hac_lags, horizon - 1) and reject +/-inf ic_series."""
-    from factor_evaluation.conditional import ConditionalRegimeConfig, evaluate_conditional_regime
-
-    rng = np.random.default_rng(505)
-    dates = pd.bdate_range("2019-01-02", periods=300)
-    ic_20 = pd.Series(
-        np.convolve(rng.normal(0.02, 0.05, 320), np.ones(20) / 20.0, mode="valid")[:300],
-        index=dates,
-    )
-    reg = pd.Series(["RISK_OFF" if (i // 30) % 2 == 0 else "RISK_ON" for i in range(300)], index=dates)
-    r_lag5 = evaluate_conditional_regime(
-        "f_h20", ic_20, reg, ["RISK_OFF"], config=ConditionalRegimeConfig(horizon=20, hac_lags=5)
-    )
-    r_lag19 = evaluate_conditional_regime(
-        "f_h20", ic_20, reg, ["RISK_OFF"], config=ConditionalRegimeConfig(horizon=20, hac_lags=19)
-    )
-    assert np.isclose(r_lag5.interaction_tstat, r_lag19.interaction_tstat)
-
-    ic_inf = ic_20.copy()
-    ic_inf.iloc[10] = np.inf
-    with pytest.raises(ValueError, match="infinite"):
-        evaluate_conditional_regime("f_inf", ic_inf, reg, ["RISK_OFF"])
 
 
-def test_r5_screening_nan_oos_n_obs_fails_closed() -> None:
-    """5M: apply_screening_gates must emit INSUFFICIENT_OOS when oos_n_obs is NaN."""
-    from factor_evaluation.screening import (
-        ScreeningConfig,
-        apply_screening_gates,
-        evaluate_factor_robustness,
-    )
-
-    rng = np.random.default_rng(506)
-    dates = pd.bdate_range("2018-01-02", periods=1000)
-    ic = pd.Series(rng.normal(0.05, 0.04, 1000), index=dates)
-    cfg = ScreeningConfig(split_date="2020-06-01", recent_start_date="2021-01-01", min_obs=100, min_years=2)
-    rec = evaluate_factor_robustness(ic, factor_name="nan_oos_f", config=cfg)
-    import dataclasses
-
-    df = pd.DataFrame([dataclasses.asdict(rec)])
-    df.loc[0, "oos_n_obs"] = np.nan
-    gated = apply_screening_gates(df, config=cfg)
-    assert gated.loc[0, "status"] == "REJECT"
-    assert "INSUFFICIENT_OOS" in str(gated.loc[0, "reject_reasons"])
 
 
 def test_r5_centralized_validate_rejects_inf_by_default() -> None:
@@ -849,3 +715,998 @@ def test_r6_pure_factor_returns_blocks_collinear_style_proxy_under_default_ridge
     res = pure_factor_returns(f_exact_combo, ret, style_exposures={"s1": s1, "s2": s2}, eligible=elig)
     assert res.n_dates == 0
     assert res.pure_sharpe == 0.0
+
+
+# =============================================================================
+# Round 9 Framework-Level Adversarial Canary Tests
+# =============================================================================
+
+
+def _make_r9_short_alpha_universe(
+    seed: int = 901,
+    n_dates: int = 260,
+    n_assets: int = 40,
+) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    """Build a synthetic panel where a 5d signal decays by 20d (ideal ENTRY_OVERLAY)."""
+    rng = np.random.default_rng(seed)
+    dates = pd.bdate_range("2021-01-04", periods=n_dates)
+    assets = [f"A{i:03d}" for i in range(n_assets)]
+    elig = pd.DataFrame(True, index=dates, columns=assets)
+
+    # Pure 5d signal that reverses after 5 days so 20d forward IC is ~0
+    sig = rng.normal(0.0, 1.0, (n_dates, n_assets))
+    daily_ret = rng.normal(0.0002, 0.012, (n_dates, n_assets))
+    for t in range(n_dates - 12):
+        daily_ret[t + 2] += 0.009 * sig[t]
+        daily_ret[t + 7] -= 0.009 * sig[t]
+    close = pd.DataFrame(
+        10.0 * np.exp(np.cumsum(daily_ret, axis=0)),
+        index=dates,
+        columns=assets,
+    )
+    factor = pd.DataFrame(sig, index=dates, columns=assets)
+    return factor, close, elig, pd.DataFrame(daily_ret, index=dates, columns=assets)
+
+
+def test_r9_entry_overlay_5d_style_proxy_rejected_by_short_gate7() -> None:
+    """9A: ENTRY_OVERLAY must evaluate Gate 7 at short_horizon so 5d pure style proxies cannot sneak in."""
+    from factor_evaluation.admission import audit_factor_admission
+
+    factor, close, elig, _ = _make_r9_short_alpha_universe(seed=901)
+    # Without style exposures, the 5d factor qualifies for ENTRY_OVERLAY
+    res_no_style = audit_factor_admission(
+        "short_5d_alpha",
+        factor,
+        close,
+        eligible=elig,
+        primary_horizon=20,
+        horizons=(5, 10, 20),
+        min_cross_section=10,
+        direction=1,
+        buy_cost_bps=0.0,
+        sell_cost_bps=0.0,
+    )
+    assert res_no_style.admitted is True
+    assert res_no_style.route == "ENTRY_OVERLAY"
+
+    # When the 5d factor is a 100% collinear clone of a style exposure, short-horizon Gate 7 must block it
+    style_clone = 2.5 * factor - 0.7
+    res_with_style = audit_factor_admission(
+        "short_5d_style_proxy",
+        factor,
+        close,
+        eligible=elig,
+        primary_horizon=20,
+        horizons=(5, 10, 20),
+        min_cross_section=10,
+        direction=1,
+        buy_cost_bps=0.0,
+        sell_cost_bps=0.0,
+        style_controls={"size": style_clone},
+    )
+    assert res_with_style.admitted is False
+    assert res_with_style.route == "REJECT"
+    g7_short = [g for g in res_with_style.gates if g.name == "gate7_overlay_style_neutralization"]
+    assert len(g7_short) == 1
+    assert g7_short[0].passed is False
+
+
+def test_r9_entry_overlay_uses_short_horizon_pvalue_for_batch_and_stream_fdr(
+    tmp_path: Any,
+) -> None:
+    """9B: Global BH/BY FDR in batch & stream must use short_horizon_pvalue for ENTRY_OVERLAY."""
+    from factor_evaluation.admission import audit_factor_batch, audit_factor_stream
+
+    factor, close, elig, _ = _make_r9_short_alpha_universe(seed=902)
+    batch = audit_factor_batch(
+        {"ovl_5d": factor},
+        close,
+        eligible=elig,
+        primary_horizon=20,
+        horizons=(5, 10, 20),
+        min_cross_section=10,
+        directions={"ovl_5d": 1},
+        fdr_alpha=0.05,
+        fdr_method="BH",
+        total_trials=10,
+        buy_cost_bps=0.0,
+        sell_cost_bps=0.0,
+    )
+    res_b = batch.results["ovl_5d"]
+    assert res_b.route == "ENTRY_OVERLAY"
+    assert res_b.admitted is True
+    assert np.isfinite(res_b.short_horizon_pvalue)
+    assert res_b.short_horizon_pvalue < 0.005
+
+    ckpt = tmp_path / "ovl_stream.jsonl"
+    stream1 = audit_factor_stream(
+        ["ovl_5d"],
+        lambda _n: factor,
+        close,
+        eligible=elig,
+        primary_horizon=20,
+        horizons=(5, 10, 20),
+        min_cross_section=10,
+        directions={"ovl_5d": 1},
+        fdr_alpha=0.05,
+        fdr_method="BH",
+        total_trials=10,
+        checkpoint_path=ckpt,
+        buy_cost_bps=0.0,
+        sell_cost_bps=0.0,
+    )
+    assert stream1.results["ovl_5d"].route == "ENTRY_OVERLAY"
+    assert stream1.results["ovl_5d"].admitted is True
+
+    # Resume from checkpoint must produce identical FDR q-value and route
+    stream2 = audit_factor_stream(
+        ["ovl_5d"],
+        lambda _n: factor,
+        close,
+        eligible=elig,
+        primary_horizon=20,
+        horizons=(5, 10, 20),
+        min_cross_section=10,
+        directions={"ovl_5d": 1},
+        fdr_alpha=0.05,
+        fdr_method="BH",
+        total_trials=10,
+        checkpoint_path=ckpt,
+        buy_cost_bps=0.0,
+        sell_cost_bps=0.0,
+    )
+    assert stream2.results["ovl_5d"].route == "ENTRY_OVERLAY"
+    assert np.isclose(
+        float(stream1.summary.loc[0, "fdr_q"]),
+        float(stream2.summary.loc[0, "fdr_q"]),
+    )
+
+
+def test_r9_gate_only_enforces_cost_stress() -> None:
+    """9C: GATE_ONLY must fail when stress_cost_multiplier erodes Q2..Qn vs Q1 spread below threshold."""
+    from factor_evaluation.admission import audit_factor_admission
+
+    rng = np.random.default_rng(903)
+    n_dates, n_assets = 260, 40
+    dates = pd.bdate_range("2021-01-04", periods=n_dates)
+    assets = [f"G{i:03d}" for i in range(n_assets)]
+    elig = pd.DataFrame(True, index=dates, columns=assets)
+
+    # Sticky bottom quintile (assets 0..7 always in Q1, low turnover) lags modestly,
+    # while Q2..Q5 (assets 8..39) churn randomly every day (high turnover).
+    sig = np.zeros((n_dates, n_assets), dtype=np.float64)
+    sig[:, :8] = -5.0 + rng.normal(0.0, 0.05, (n_dates, 8))
+    sig[:, 8:] = rng.normal(1.0, 1.0, (n_dates, n_assets - 8))
+
+    daily_ret = rng.normal(0.0004, 0.008, (n_dates, n_assets))
+    daily_ret[:, :8] -= 0.0008  # Q1 lags by ~20% annualized before costs
+    close = pd.DataFrame(
+        10.0 * np.exp(np.cumsum(daily_ret, axis=0)),
+        index=dates,
+        columns=assets,
+    )
+    factor = pd.DataFrame(sig, index=dates, columns=assets)
+
+    # At 1x cost (no extra stress), GATE_ONLY passes
+    res_base = audit_factor_admission(
+        "gate_cand_base",
+        factor,
+        close,
+        eligible=elig,
+        primary_horizon=20,
+        min_cross_section=10,
+        direction=1,
+        buy_cost_bps=80.0,
+        sell_cost_bps=80.0,
+        stress_cost_multiplier=None,
+        min_top_active_excess=0.50,  # force MAIN_POOL fail so GATE_ONLY path is exercised
+    )
+    assert res_base.admitted is True
+    assert res_base.route == "GATE_ONLY"
+
+    # Under 5x cost stress, high-turnover Q2..Q5 suffer heavy cost drag while sticky Q1 does not,
+    # collapsing stress_rest_vs_q1 so GATE_ONLY MUST be rejected!
+    res_stress = audit_factor_admission(
+        "gate_cand_stress",
+        factor,
+        close,
+        eligible=elig,
+        primary_horizon=20,
+        min_cross_section=10,
+        direction=1,
+        buy_cost_bps=80.0,
+        sell_cost_bps=80.0,
+        stress_cost_multiplier=5.0,
+        min_top_active_excess=0.50,
+    )
+    assert res_stress.admitted is False
+    assert res_stress.route == "REJECT"
+
+
+def test_r9_batch_and_stream_eliminate_ghost_blocker_after_fdr(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Any,
+) -> None:
+    """9D: An FDR-rejected weak factor must NOT ghost-block a correlated stronger factor via Gate 4."""
+    import factor_evaluation.admission as adm
+
+    rng = np.random.default_rng(904)
+    dates = pd.bdate_range("2021-01-04", periods=120)
+    assets = [f"S{i:03d}" for i in range(25)]
+    close = pd.DataFrame(
+        10.0 * np.exp(np.cumsum(rng.normal(0.0005, 0.01, (120, 25)), axis=0)),
+        index=dates,
+        columns=assets,
+    )
+    elig = pd.DataFrame(True, index=dates, columns=assets)
+    base = pd.DataFrame(rng.normal(0.0, 1.0, (120, 25)), index=dates, columns=assets)
+    # f_weak and f_strong are 99.9% correlated
+    f_weak = base.copy()
+    f_strong = base + pd.DataFrame(rng.normal(0.0, 0.01, (120, 25)), index=dates, columns=assets)
+
+    def _stub_audit(
+        factor_name: str,
+        *_args: Any,
+        **_kwargs: Any,
+    ) -> adm.FactorAdmissionResult:
+        # f_weak has p=0.04 (fails BH at alpha=0.05 with total_trials=100 -> q=1.0),
+        # f_strong has p=1e-6 (survives BH -> q=1e-4 <= 0.05).
+        pval = 0.04 if factor_name == "f_weak" else 1e-6
+        icir = 0.90 if factor_name == "f_weak" else 0.85
+        return adm.FactorAdmissionResult(
+            factor_name=factor_name,
+            admitted=True,
+            route="MAIN_POOL",
+            gates=(adm.AdmissionGateCheck("gate1_icir", True, icir, 0.3, "stub"),),
+            non_overlapping_icir=icir,
+            first_half_ic=0.05,
+            second_half_ic=0.05,
+            half_life_days=10.0,
+            max_library_corr=0.0,
+            lifecycle_state="ACTIVE",
+            effective_direction=1,
+            non_overlapping_tstat=2.1 if factor_name == "f_weak" else 6.0,
+            non_overlapping_pvalue=pval,
+        )
+
+    monkeypatch.setattr(adm, "audit_factor_admission", _stub_audit)
+
+    # Batch: f_weak has slightly higher pre-score or order, gets rejected by FDR -> f_strong MUST survive!
+    batch = adm.audit_factor_batch(
+        {"f_weak": f_weak, "f_strong": f_strong},
+        close,
+        eligible=elig,
+        fdr_alpha=0.05,
+        fdr_method="BH",
+        total_trials=100,
+        max_library_corr=0.70,
+    )
+    assert batch.results["f_weak"].admitted is False
+    assert batch.results["f_strong"].admitted is True
+    assert batch.results["f_strong"].route == "MAIN_POOL"
+
+    # Stream: f_weak arrives FIRST, gets rejected by FDR -> f_strong MUST survive!
+    ckpt = tmp_path / "ghost_stream.jsonl"
+    panels = {"f_weak": f_weak, "f_strong": f_strong}
+    stream = adm.audit_factor_stream(
+        ["f_weak", "f_strong"],
+        lambda n: panels[n],
+        close,
+        eligible=elig,
+        fdr_alpha=0.05,
+        fdr_method="BH",
+        total_trials=100,
+        max_library_corr=0.70,
+        checkpoint_path=ckpt,
+    )
+    assert stream.results["f_weak"].admitted is False
+    assert stream.results["f_strong"].admitted is True
+    assert stream.results["f_strong"].route == "MAIN_POOL"
+def test_r9_validate_factor_manifest_requires_sha256_and_handles_nan() -> None:
+    """9F: validate_factor_manifest must reject missing manifest_sha256 by default and handle NaN safely."""
+    from factor_evaluation.admission import (
+        BatchAdmissionResult,
+        FactorAdmissionResult,
+        export_admitted_factors_manifest,
+        validate_factor_manifest,
+    )
+
+    res = FactorAdmissionResult(
+        factor_name="f_ok",
+        admitted=True,
+        route="MAIN_POOL",
+        gates=(),
+        non_overlapping_icir=0.6,
+        first_half_ic=0.04,
+        second_half_ic=0.05,
+        half_life_days=15.0,
+        max_library_corr=0.1,
+        lifecycle_state="ACTIVE",
+        effective_direction=1,
+    )
+    batch = BatchAdmissionResult(
+        results={"f_ok": res},
+        summary=pd.DataFrame(),
+        main_pool=("f_ok",),
+        gate_only=(),
+        entry_overlay=(),
+        rejected=(),
+        regime_scoped=(),
+        conditional_regime=(),
+    )
+    manifest = export_admitted_factors_manifest(batch)
+    assert validate_factor_manifest(manifest) == []
+
+    # Deleting manifest_sha256 must fail default validation
+    no_sha = {k: v for k, v in manifest.items() if k != "manifest_sha256"}
+    errs = validate_factor_manifest(no_sha)
+    assert any("manifest_sha256" in e for e in errs)
+    assert validate_factor_manifest(no_sha, require_sha256=False) == []
+
+    # Non-JSON float (NaN) inside manifest dict must return structured error, not raise ValueError
+    nan_manifest = dict(manifest)
+    nan_manifest["bad_metric"] = float("nan")
+    errs_nan = validate_factor_manifest(nan_manifest)
+    assert any("non-JSON" in e for e in errs_nan)
+
+
+def test_r9_overfit_observed_override_rejects_bool_nan_inf() -> None:
+    """9G: circular_shift_placebo & cross_section_shift_placebo must reject bool/NaN/inf observed_override."""
+    from factor_evaluation.overfit import circular_shift_placebo, cross_section_shift_placebo
+
+    rng = np.random.default_rng(906)
+    dates = pd.bdate_range("2021-01-04", periods=60)
+    assets = [f"A{i:02d}" for i in range(15)]
+    f = pd.DataFrame(rng.normal(0, 1, (60, 15)), index=dates, columns=assets)
+    r = pd.DataFrame(rng.normal(0, 0.01, (60, 15)), index=dates, columns=assets)
+
+    for fn in (circular_shift_placebo, cross_section_shift_placebo):
+        with pytest.raises(TypeError, match="observed_override"):
+            fn(f, r, observed_override=True)  # type: ignore[arg-type]
+        for bad in (float("nan"), float("inf"), float("-inf")):
+            with pytest.raises(ValueError, match="observed_override"):
+                fn(f, r, observed_override=bad)
+def test_r9_batch_and_stream_validate_shared_kwargs() -> None:
+    """9I: audit_factor_batch & audit_factor_stream must validate shared direction/min_overlap_dates/max_library_r2."""
+    from factor_evaluation.admission import audit_factor_batch, audit_factor_stream
+
+    rng = np.random.default_rng(908)
+    dates = pd.bdate_range("2021-01-04", periods=30)
+    assets = [f"A{i:02d}" for i in range(12)]
+    close = pd.DataFrame(10.0 + rng.normal(0, 0.1, (30, 12)), index=dates, columns=assets)
+    elig = pd.DataFrame(True, index=dates, columns=assets)
+    f = pd.DataFrame(rng.normal(0, 1, (30, 12)), index=dates, columns=assets)
+
+    with pytest.raises((TypeError, ValueError)):
+        audit_factor_batch({"f": f}, close, eligible=elig, isolate_candidate_errors=True, direction=True)
+    with pytest.raises(ValueError):
+        audit_factor_batch({"f": f}, close, eligible=elig, isolate_candidate_errors=True, min_overlap_dates=-1)
+    with pytest.raises(ValueError):
+        audit_factor_batch({"f": f}, close, eligible=elig, isolate_candidate_errors=True, max_library_r2=float("nan"))
+
+    with pytest.raises((TypeError, ValueError)):
+        audit_factor_stream(["f"], lambda _n: f, close, eligible=elig, isolate_candidate_errors=True, direction=True)
+    with pytest.raises(ValueError):
+        audit_factor_stream(["f"], lambda _n: f, close, eligible=elig, isolate_candidate_errors=True, min_overlap_dates=-1)
+    with pytest.raises(ValueError):
+        audit_factor_stream(
+            ["f"], lambda _n: f, close, eligible=elig, isolate_candidate_errors=True, max_library_r2=float("nan")
+        )
+
+
+# =============================================================================
+# Round 10 Framework-Level Adversarial Canary Tests
+# =============================================================================
+
+
+def test_r10_audit_pit_truncation_catches_survivorship_dropped_assets_and_dates() -> None:
+    """10A: audit_pit_truncation must catch survivorship-dropped assets & missing dates <= cutoff
+    without false positives on future-IPO assets."""
+    from factor_evaluation.hygiene import audit_pit_truncation
+
+    rng = np.random.default_rng(1001)
+    dates = pd.bdate_range("2020-01-02", periods=100)
+    assets = [f"A{i:02d}" for i in range(10)]
+    full = pd.DataFrame(rng.normal(0, 1, (100, 10)), index=dates, columns=assets)
+    cutoff = dates[59]
+
+    # 1) Legitimate future-IPO asset (NaN on <= cutoff in full, absent in truncated) -> MUST PASS
+    full_with_ipo = full.copy()
+    full_with_ipo["IPO_LATE"] = np.nan
+    full_with_ipo.iloc[70:, full_with_ipo.columns.get_loc("IPO_LATE")] = 1.0
+    trunc_clean = full.iloc[:60].copy()
+    res_ipo = audit_pit_truncation(full_with_ipo, trunc_clean, cutoff_date=cutoff)
+    assert res_ipo.passes is True
+    assert res_ipo.n_changed_cells == 0
+
+    # 2) Survivorship-bias poison: asset existed on <= cutoff in truncated, dropped in full -> MUST FAIL
+    full_survivorship = full.drop(columns=["A00"])
+    res_surv = audit_pit_truncation(full_survivorship, trunc_clean, cutoff_date=cutoff)
+    assert res_surv.passes is False
+    assert res_surv.n_changed_cells == 60
+    assert res_surv.max_abs_diff == float("inf")
+
+    # 3) Missing historical dates <= cutoff in full vs truncated -> MUST FAIL
+    full_missing_dates = full.iloc[5:].copy()
+    res_dates = audit_pit_truncation(full_missing_dates, trunc_clean, cutoff_date=cutoff)
+    assert res_dates.passes is False
+    assert res_dates.n_changed_cells == 5 * 10
+
+
+def test_r10_staggered_portfolios_exact_1_over_k_entry_fee_conservation() -> None:
+    """10B: staggered_factor_portfolios must treat unstarted tranches as 1/K cash sleeves
+    so total entry fee equals 1.0x (not H_K = 1 + 1/2 + ... + 1/K)."""
+    from factor_evaluation.portfolios import staggered_factor_portfolios
+
+    rng = np.random.default_rng(1002)
+    dates = pd.bdate_range("2020-01-02", periods=40)
+    assets = [f"S{i:02d}" for i in range(20)]
+    # Constant factor over time so there is ZERO turnover after initial entry!
+    base_sig = rng.normal(0.0, 1.0, (1, 20))
+    f = pd.DataFrame(np.repeat(base_sig, 40, axis=0), index=dates, columns=assets)
+    r = pd.DataFrame(0.0, index=dates, columns=assets)  # 0% market return -> only entry fees!
+    elig = pd.DataFrame(True, index=dates, columns=assets)
+    bm = pd.Series(0.0, index=dates)
+
+    pf = staggered_factor_portfolios(
+        f,
+        asset_returns=r,
+        eligible=elig,
+        rebalance_every=20,
+        n_tranches=4,
+        entry_shift=1,
+        groups=2,
+        min_members=2,
+        direction="high",
+        benchmark_returns=bm,
+        buy_cost_bps=100.0,
+        sell_cost_bps=100.0,
+    )
+    g2 = pf.groups.xs(2, level="group")
+    # With 100 bps buy fee (rate b = 0.01), exact 1-time entry fee per 1/4 sleeve is (1 - 1/(1+b))/4,
+    # so across 4 tranches total fee == 1 - 1/1.01 = 0.00990099... (NOT 2.083x!).
+    expected_total_fee = 1.0 - 1.0 / 1.01
+    actual_total_fee = float(g2["fee"].sum())
+    assert np.isclose(actual_total_fee, expected_total_fee, rtol=1e-6, atol=1e-8)
+    # Final net_nav after 4 sequential 1/4 entries at 0% market return should be ~ (1 - b/(1+b)/4)^4 ~ 0.99014
+    final_nav = float(g2["net_nav"].iloc[-1])
+    assert abs((1.0 - final_nav) - expected_total_fee) < 2e-4
+
+
+def test_r12_entry_overlay_enforces_inverted_u_and_top_vs_mid() -> None:
+    """12A: ENTRY_OVERLAY must enforce max_top_group_drop (inverted-U) and min_top_vs_mid_spread
+    symmetrically with MAIN_POOL instead of discarding ovl_group_cagrs."""
+    from factor_evaluation.admission import audit_factor_admission
+
+    rng = np.random.default_rng(1201)
+    n_days, n_assets = 260, 50
+    dates = pd.bdate_range("2020-01-02", periods=n_days)
+    assets = [f"A{i:02d}" for i in range(n_assets)]
+
+    # Fast-decay factor: switches every 5 days so 5d IC is strong while 20d IC decays (< half-life)
+    raw = np.zeros((n_days, n_assets), dtype=float)
+    ret = rng.normal(0.0, 0.008, (n_days, n_assets))
+    for blk in range(0, n_days, 5):
+        end = min(blk + 5, n_days)
+        perm = rng.permutation(n_assets)
+        # Assign exact 5-quantile scores: Q1..Q5
+        scores = np.empty(n_assets, dtype=float)
+        scores[perm[:10]] = -2.0   # Q1
+        scores[perm[10:20]] = -1.0 # Q2
+        scores[perm[20:30]] = 0.0  # Q3 (mid)
+        scores[perm[30:40]] = 1.0  # Q4 (peak -> inverted-U!)
+        scores[perm[40:50]] = 2.0  # Q5 (drops sharply below Q4, still above benchmark & Q1)
+        raw[blk:end, :] = scores
+        # Next-5-day return profile: Q4 = +35 bps/day, Q5 = +12 bps/day, Q3 = +10 bps/day, Q2 = -5 bps/day, Q1 = -30 bps/day
+        if blk + 1 < n_days:
+            r_end = min(blk + 6, n_days)
+            ret[blk + 1 : r_end, perm[:10]] -= 0.0030
+            ret[blk + 1 : r_end, perm[10:20]] -= 0.0005
+            ret[blk + 1 : r_end, perm[20:30]] += 0.0010
+            ret[blk + 1 : r_end, perm[30:40]] += 0.0035
+            ret[blk + 1 : r_end, perm[40:50]] += 0.0012
+
+    close = pd.DataFrame(100.0 * np.cumprod(1.0 + ret, axis=0), index=dates, columns=assets)
+    factor = pd.DataFrame(raw, index=dates, columns=assets)
+    elig = pd.DataFrame(True, index=dates, columns=assets)
+
+    common_kwargs = {
+        "primary_horizon": 20,
+        "horizons": (5, 10, 20),
+        "entry_shift": 1,
+        "min_icir": 0.3,
+        "min_half_life_days": 15.0,
+        "min_non_overlapping_n": 10,
+        "max_pvalue": 0.10,
+        "require_long_only": True,
+        "require_overlay_cost_pass": True,
+        "min_overlay_active_excess": 0.0,
+        "n_groups": 5,
+        "n_tranches": 1,
+        "buy_cost_bps": 0.0,
+        "sell_cost_bps": 0.0,
+        "min_coverage": 0.8,
+    }
+
+    # 1) Without inverted-U or top-vs-mid guard, factor routes to ENTRY_OVERLAY
+    res_relaxed = audit_factor_admission(
+        "poison_overlay_inverted_u", factor, close, eligible=elig,
+        max_top_group_drop=None,
+        min_top_vs_mid_spread=None,
+        **common_kwargs,
+    )
+    assert res_relaxed.route == "ENTRY_OVERLAY", f"expected ENTRY_OVERLAY, got {res_relaxed.route}: {res_relaxed.gates}"
+
+    # 2) With max_top_group_drop=0.02 (strict_mode default), inverted-U Q5 < Q4 must be REJECTED
+    res_inv_u = audit_factor_admission(
+        "poison_overlay_inverted_u", factor, close, eligible=elig,
+        max_top_group_drop=0.02,
+        min_top_vs_mid_spread=None,
+        **common_kwargs,
+    )
+    assert res_inv_u.route == "REJECT"
+    ovl_gate = next(g for g in res_inv_u.gates if g.name == "gate6_overlay_tradability")
+    assert ovl_gate.passed is False
+    assert "Q5-Q4=" in ovl_gate.detail
+
+    # 3) With min_top_vs_mid_spread=0.20, weak Q5-Q3 spread must also be REJECTED
+    res_mid = audit_factor_admission(
+        "poison_overlay_inverted_u", factor, close, eligible=elig,
+        max_top_group_drop=None,
+        min_top_vs_mid_spread=0.20,
+        **common_kwargs,
+    )
+    assert res_mid.route == "REJECT"
+    ovl_gate_mid = next(g for g in res_mid.gates if g.name == "gate6_overlay_tradability")
+    assert ovl_gate_mid.passed is False
+    assert "Q5-Qmid=" in ovl_gate_mid.detail
+
+
+def test_r13_series_only_apis_reject_dataframe_uniformly() -> None:
+    """13A: Framework-level expected_type='series' prevents obscure TypeError/AttributeError
+    when a DataFrame is passed to Series-only APIs."""
+    from factor_evaluation.orthogonality import tail_crash_correlation
+    from factor_evaluation.overfit import block_bootstrap_stress
+    from factor_evaluation.portfolios import decompose_active_return
+
+    dates = pd.bdate_range("2020-01-02", periods=60)
+    df2 = pd.DataFrame({"a": np.linspace(0.0, 0.01, 60), "b": np.linspace(0.01, 0.0, 60)}, index=dates)
+    s1 = pd.Series(np.linspace(0.0, 0.01, 60), index=dates)
+
+    with pytest.raises(TypeError, match="pandas Series"):
+        tail_crash_correlation(df2, s1)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="pandas Series"):
+        block_bootstrap_stress(df2, block_length=5, n_paths=50)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="pandas Series"):
+        decompose_active_return(df2, s1, s1)  # type: ignore[arg-type]
+
+
+def test_r13_explicit_benchmark_internal_gap_fails_closed_no_zero_fill() -> None:
+    """13B: Missing internal dates in an explicit benchmark_returns must NOT be silently filled
+    with 0.0% return or fall back to nanmean(group_cagrs) — Gate 6 must fail closed."""
+    from factor_evaluation.admission import audit_factor_admission
+
+    rng = np.random.default_rng(1302)
+    dates = pd.bdate_range("2020-01-02", periods=260)
+    assets = [f"A{i:02d}" for i in range(40)]
+    sig = rng.normal(0.0, 1.0, (260, 40))
+    # Strong alpha factor
+    ret = rng.normal(0.001, 0.01, (260, 40))
+    ret[1:] += 0.0025 * sig[:-1]
+    close = pd.DataFrame(100.0 * np.cumprod(1.0 + ret, axis=0), index=dates, columns=assets)
+    factor = pd.DataFrame(sig, index=dates, columns=assets)
+    elig = pd.DataFrame(True, index=dates, columns=assets)
+
+    # Explicit benchmark that beats the factor (massive +0.5%/day bull run) when complete,
+    # EXCEPT 35% of its dates are NaN (65% overlap >= 50% threshold).
+    bm_full = pd.Series(0.005, index=dates)
+    bm_gapped = bm_full.copy()
+    bm_gapped.iloc[40:130] = np.nan  # 90/260 = 34.6% missing -> old code filled 0.0%!
+
+    res = audit_factor_admission(
+        "gapped_bench_poison",
+        factor,
+        close,
+        eligible=elig,
+        benchmark_returns=bm_gapped,
+        primary_horizon=20,
+        horizons=(5, 10, 20),
+        entry_shift=1,
+        min_icir=0.3,
+        min_half_life_days=1.0,
+        min_non_overlapping_n=8,
+        max_pvalue=0.10,
+        require_long_only=True,
+        min_top_active_excess=0.0,
+        n_groups=5,
+        n_tranches=1,
+        buy_cost_bps=0.0,
+        sell_cost_bps=0.0,
+    )
+    assert res.route == "REJECT"
+    assert not np.isfinite(res.top_active_excess)
+
+
+def test_r13_stream_checkpoint_rejects_nonstandard_json_nan_infinity(tmp_path) -> None:
+    """13C: audit_factor_stream must reject NaN/Infinity injected into checkpoint JSONL."""
+    from factor_evaluation.admission import audit_factor_stream
+
+    dates = pd.bdate_range("2020-01-02", periods=60)
+    assets = [f"A{i:02d}" for i in range(15)]
+    close = pd.DataFrame(100.0, index=dates, columns=assets)
+    elig = pd.DataFrame(True, index=dates, columns=assets)
+    f = pd.DataFrame(1.0, index=dates, columns=assets)
+
+    ckpt = tmp_path / "tampered.jsonl"
+    ckpt.write_text('{"factor_name": "f1", "admitted": true, "non_overlapping_pvalue": NaN}\n', encoding="utf-8")
+
+    with pytest.raises(ValueError, match="Non-standard JSON constant"):
+        audit_factor_stream(
+            ["f1"],
+            lambda _: f,
+            close=close,
+            eligible=elig,
+            checkpoint_path=ckpt,
+        )
+
+
+def test_r13_manifest_export_entry_overlay_gate6_and_raw_p_parity() -> None:
+    """13D: export_admitted_factors_manifest must report gate6_pass from gate6_overlay_tradability
+    and raw_p from short_horizon_pvalue for ENTRY_OVERLAY factors."""
+    from factor_evaluation.admission import (
+        AdmissionGateCheck,
+        BatchAdmissionResult,
+        FactorAdmissionResult,
+        export_admitted_factors_manifest,
+    )
+
+    res = FactorAdmissionResult(
+        factor_name="ovl_fast_alpha",
+        admitted=True,
+        route="ENTRY_OVERLAY",
+        gates=(
+            AdmissionGateCheck("gate6_long_only_tradability", False, -0.02, 0.0, "20d failed"),
+            AdmissionGateCheck("gate6_overlay_tradability", True, 0.08, 0.0, "5d passed"),
+        ),
+        non_overlapping_icir=0.25,
+        first_half_ic=0.01,
+        second_half_ic=0.01,
+        half_life_days=5.0,
+        max_library_corr=0.10,
+        lifecycle_state="ACTIVE",
+        effective_direction=1,
+        non_overlapping_pvalue=0.42,
+        short_horizon_pvalue=0.002,
+    )
+    summary = pd.DataFrame([{"factor_name": "ovl_fast_alpha", "fdr_q": 0.004}])
+    batch = BatchAdmissionResult(
+        results={"ovl_fast_alpha": res},
+        summary=summary,
+        main_pool=(),
+        gate_only=(),
+        entry_overlay=("ovl_fast_alpha",),
+        regime_scoped=(),
+        conditional_regime=(),
+        rejected=(),
+    )
+    manifest = export_admitted_factors_manifest(batch, include_metrics=True)
+    entry = manifest["factors"]["ovl_fast_alpha"]
+    assert entry["gate6_pass"] is True
+    assert entry["raw_p"] == pytest.approx(0.002)
+    assert entry["q_value"] == pytest.approx(0.004)
+
+
+def test_r13_purged_oos_split_rejects_nat_and_tz_aware() -> None:
+    """13E: purged_oos_split must fail closed on NaT split_date or timezone-aware inputs."""
+    from factor_evaluation.research import purged_oos_split
+
+    dates = pd.bdate_range("2020-01-02", periods=60)
+    tz_dates = pd.bdate_range("2020-01-02", periods=60, tz="UTC")
+
+    with pytest.raises(ValueError, match="NaT"):
+        purged_oos_split(dates, pd.NaT, horizon=5)
+    with pytest.raises(ValueError, match="timezone-naive"):
+        purged_oos_split(tz_dates, "2020-02-15", horizon=5)
+    with pytest.raises(ValueError, match="timezone-naive"):
+        purged_oos_split(dates, pd.Timestamp("2020-02-15", tz="UTC"), horizon=5)
+
+
+def test_r14_framework_timestamp_and_dataframe_type_guards() -> None:
+    """14A: Unified validate_naive_timestamp and expected_type='dataframe' fail closed across modules."""
+    from factor_evaluation.hygiene import audit_pit_truncation, detect_zero_inflation
+    from factor_evaluation.overfit import probability_of_backtest_overfitting
+
+    dates = pd.bdate_range("2020-01-02", periods=40)
+    df = pd.DataFrame(np.ones((40, 5)), index=dates, columns=[f"A{i}" for i in range(5)])
+    s = pd.Series(np.ones(40), index=dates)
+
+    # 1) validate_naive_timestamp rejects NaT and tz-aware strings across hygiene & screening
+    with pytest.raises(ValueError, match="NaT"):
+        audit_pit_truncation(df, df.iloc[:20], cutoff_date=pd.NaT)
+    with pytest.raises(ValueError, match="timezone-naive"):
+        audit_pit_truncation(df, df.iloc[:20], cutoff_date="2020-01-20T00:00:00Z")
+
+    # 2) expected_type='dataframe' rejects bare Series uniformly
+    with pytest.raises(TypeError, match="pandas DataFrame"):
+        detect_zero_inflation(s)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="pandas DataFrame"):
+        probability_of_backtest_overfitting(s, n_partitions=4)  # type: ignore[arg-type]
+def test_r15_manifest_validator_rejects_blank_factor_name_and_valid_regime() -> None:
+    """15B: validate_factor_manifest must reject blank factor keys and blank valid_regime."""
+    from factor_evaluation.admission import compute_manifest_sha256, validate_factor_manifest
+
+    def _signed(factors: dict) -> dict:
+        m = {
+            "schema_version": "factor_manifest/1.0",
+            "factor_compute_commit": "abc",
+            "factor_evaluation_commit": "def",
+            "generated_at": "2026-12-23T00:00:00+00:00",
+            "factors": factors,
+        }
+        m["manifest_sha256"] = compute_manifest_sha256(m)
+        return m
+
+    errs_blank = validate_factor_manifest(
+        _signed({"   ": {"route": "MAIN_POOL", "direction": 1, "best_horizon": 20, "gate6_pass": True}})
+    )
+    assert any("blank factor name" in e for e in errs_blank)
+
+    errs_vr = validate_factor_manifest(
+        _signed({"f1": {"route": "REGIME_SCOPED", "direction": 1, "best_horizon": 20, "gate6_pass": True, "valid_regime": "  "}})
+    )
+    assert any("valid_regime" in e for e in errs_vr)
+
+
+def test_r16_orthogonality_capacity_and_phase_invariants() -> None:
+    """16A: factor_correlation_matrix returns NaN (not 0.0) for disjoint/uncomputable k>=2 pairs;
+    capacity_stress rejects boolean trade_value; evaluate_rebalance_phases rejects phase >= horizon."""
+    from factor_evaluation.orthogonality import factor_correlation_matrix
+    from factor_evaluation.portfolios import evaluate_rebalance_phases
+    from factor_evaluation.research import capacity_stress
+
+    dates = pd.bdate_range("2020-01-02", periods=30)
+    assets = [f"A{i:02d}" for i in range(15)]
+
+    # 1) Two factors with zero finite overlap -> max_abs_correlation must be NaN (not 0.0)
+    f_a = pd.DataFrame(np.nan, index=dates, columns=assets)
+    f_b = pd.DataFrame(np.nan, index=dates, columns=assets)
+    f_a.iloc[:10, :] = np.arange(15, dtype=float)
+    f_b.iloc[20:, :] = np.arange(15, dtype=float)
+    corr_res = factor_correlation_matrix({"a": f_a, "b": f_b}, min_cross_section=5)
+    assert np.isnan(corr_res.max_abs_correlation["a"])
+    assert np.isnan(corr_res.max_abs_correlation["b"])
+
+    # 2) capacity_stress rejects boolean trade_value
+    adv = pd.DataFrame(1e7, index=dates, columns=assets)
+    reb_bool = pd.DataFrame(
+        {"trade_value": [True, False]},
+        index=pd.MultiIndex.from_tuples([(dates[0], "A00"), (dates[1], "A01")], names=["date", "symbol"]),
+    )
+    with pytest.raises(TypeError, match="real numeric dtype"):
+        capacity_stress(reb_bool, adv=adv, capital=1e6, participation_limit=0.1)
+
+    # 3) evaluate_rebalance_phases rejects phase >= horizon
+    f_ok = pd.DataFrame(np.ones((30, 15)), index=dates, columns=assets)
+    r_ok = pd.DataFrame(0.0, index=dates, columns=assets)
+    e_ok = pd.DataFrame(True, index=dates, columns=assets)
+    bm = pd.Series(0.0, index=dates)
+    with pytest.raises(ValueError, match="must be < horizon"):
+        evaluate_rebalance_phases(
+            f_ok,
+            asset_returns=r_ok,
+            eligible=e_ok,
+            horizon=5,
+            benchmark_returns=bm,
+            phases=[0, 5],
+        )
+
+
+def test_r17_checkpoint_reload_fail_closed_and_duplicate_rebalances_cols(tmp_path) -> None:
+    """17A: audit_factor_stream must fail closed (not bypass Gate 4 dedup) when a checkpointed
+    admitted factor fails to reload under isolate_candidate_errors=True; capacity_stress must
+    reject duplicate column labels in rebalances with ValueError."""
+    import json
+
+    from factor_evaluation.admission import (
+        AdmissionGateCheck,
+        FactorAdmissionResult,
+        audit_factor_stream,
+    )
+    from factor_evaluation.research import capacity_stress
+
+    dates = pd.bdate_range("2020-01-02", periods=30)
+    assets = [f"A{i:02d}" for i in range(15)]
+
+    # 1) capacity_stress rejects duplicate columns instead of raising AttributeError
+    adv = pd.DataFrame(1e7, index=dates, columns=assets)
+    reb_dup = pd.DataFrame(
+        [[100.0, 200.0]],
+        index=pd.MultiIndex.from_tuples([(dates[0], "A00")], names=["date", "symbol"]),
+        columns=["trade_value", "trade_value"],
+    )
+    with pytest.raises(ValueError, match="duplicate labels"):
+        capacity_stress(reb_dup, adv=adv, capital=1e6, participation_limit=0.1)
+
+    # 2) audit_factor_stream checkpoint reload failure must fail closed (REJECT)
+    close = pd.DataFrame(10.0, index=dates, columns=assets)
+    eligible = pd.DataFrame(True, index=dates, columns=assets)
+    ckpt = tmp_path / "r17_reload_fail.jsonl"
+    cached_admitted = FactorAdmissionResult(
+        factor_name="ghost_admitted",
+        admitted=True,
+        route="MAIN_POOL",
+        gates=(AdmissionGateCheck("gate1_ic", True, 0.8, 0.5, "ok"),),
+        non_overlapping_icir=1.2,
+        first_half_ic=0.05,
+        second_half_ic=0.05,
+        half_life_days=20.0,
+        max_library_corr=0.0,
+        lifecycle_state="HEALTHY",
+        effective_direction=1,
+        non_overlapping_pvalue=0.001,
+    )
+    ckpt.write_text(json.dumps(cached_admitted.to_dict(), allow_nan=False) + "\n", encoding="utf-8")
+
+    def _broken_loader(name: str) -> pd.DataFrame:
+        raise FileNotFoundError(f"missing panel for {name}")
+
+    with pytest.warns(UserWarning, match="failing closed"):
+        out = audit_factor_stream(
+            factor_names=["ghost_admitted"],
+            loader=_broken_loader,
+            close=close,
+            eligible=eligible,
+            checkpoint_path=ckpt,
+            isolate_candidate_errors=True,
+            fdr_alpha=0.05,
+        )
+    assert out.results["ghost_admitted"].admitted is False
+    assert out.results["ghost_admitted"].route == "REJECT"
+    assert "ghost_admitted" in out.rejected
+
+
+def test_r18_library_r2_active_subset_float32_overflow_cli_complex_and_grid_contracts(tmp_path) -> None:
+    """18A: _max_library_r2 must not be blinded by a shorter-history library peer;
+    _compact_panel_frame must not overflow large float64 panels to inf;
+    evaluate_rebalance_phases/stress_test_portfolios must reject empty/duplicate grids."""
+    from factor_evaluation.admission import _compact_panel_frame, _max_library_r2
+    from factor_evaluation.portfolios import evaluate_rebalance_phases, stress_test_portfolios
+
+    dates = pd.bdate_range("2020-01-02", periods=40)
+    assets = [f"A{i:02d}" for i in range(25)]
+    rng = np.random.default_rng(1801)
+    a_df = pd.DataFrame(rng.standard_normal((40, 25)), index=dates, columns=assets)
+    b_df = pd.DataFrame(rng.standard_normal((40, 25)), index=dates, columns=assets)
+    # Younger peer C covers only the last 3 days (disjoint from first 37 days)
+    c_df = pd.DataFrame(rng.standard_normal((3, 25)), index=dates[-3:], columns=assets)
+    # Candidate is an exact 50/50 linear clone of A + B across all 40 days
+    clone_df = 0.7071 * a_df + 0.7071 * b_df
+    elig = pd.DataFrame(True, index=dates, columns=assets)
+
+    # 1) _max_library_r2 must detect R^2 ~ 1.0 even though peer C only exists on 3 days
+    r2 = _max_library_r2(clone_df, {"a": a_df, "b": b_df, "c_young": c_df}, elig, min_cross_section=10)
+    assert r2 > 0.90, f"Younger library peer blinded _max_library_r2: got {r2}"
+
+    # 2) _compact_panel_frame must preserve float64 instead of overflowing >3.4e38 to +inf
+    huge_df = pd.DataFrame(1e40, index=dates[:5], columns=assets[:5], dtype=np.float64)
+    compacted = _compact_panel_frame(huge_df)
+    assert np.all(np.isfinite(compacted.to_numpy(dtype=np.float64)))
+    assert compacted.to_numpy().dtype == np.float64
+
+    # 3) evaluate_rebalance_phases & stress_test_portfolios reject empty/duplicate grids
+    r_ok = pd.DataFrame(0.0, index=dates, columns=assets)
+    bm = pd.Series(0.0, index=dates)
+    with pytest.raises(ValueError, match="non-empty"):
+        evaluate_rebalance_phases(
+            a_df, asset_returns=r_ok, eligible=elig, horizon=5, benchmark_returns=bm, phases=[]
+        )
+    with pytest.raises(ValueError, match="duplicate"):
+        evaluate_rebalance_phases(
+            a_df, asset_returns=r_ok, eligible=elig, horizon=5, benchmark_returns=bm, phases=[0, 0]
+        )
+    with pytest.raises(ValueError, match="non-empty"):
+        stress_test_portfolios(
+            a_df,
+            asset_returns=r_ok,
+            eligible=elig,
+            decision_dates=dates[::5],
+            benchmark_returns=bm,
+            cost_multipliers=(),
+        )
+    with pytest.raises(ValueError, match="non-empty"):
+        stress_test_portfolios(
+            a_df,
+            asset_returns=r_ok,
+            eligible=elig,
+            decision_dates=dates[::5],
+            benchmark_returns=bm,
+            entry_shifts=(),
+        )
+
+
+def test_r19_unified_seed_rebalance_dates_and_multi_cutoff_early_validation() -> None:
+    """19A: All RNG-seeded public APIs (placebo_test, block_bootstrap_stress, ablation_compare)
+    must reject bool/negative seeds via validate_int; placebo_test must reject NaT rebalance_dates;
+    audit_pit_truncation_multi_cutoff must validate atol and full_output before empty early return."""
+    from factor_evaluation.hygiene import audit_pit_truncation_multi_cutoff
+    from factor_evaluation.overfit import block_bootstrap_stress, placebo_test
+    from factor_evaluation.research import ablation_compare
+
+    dates = pd.bdate_range("2020-01-02", periods=40)
+    assets = [f"A{i:02d}" for i in range(15)]
+    rng = np.random.default_rng(1909)
+    f_ok = pd.DataFrame(rng.standard_normal((40, 15)), index=dates, columns=assets)
+    r_ok = pd.DataFrame(rng.normal(0.0005, 0.01, (40, 15)), index=dates, columns=assets)
+    e_ok = pd.DataFrame(True, index=dates, columns=assets)
+    bm = pd.Series(rng.normal(0.0002, 0.01, 40), index=dates)
+
+    # 1) block_bootstrap_stress rejects bool/negative seed
+    with pytest.raises(TypeError, match="seed"):
+        block_bootstrap_stress(bm, block_length=5, n_paths=50, seed=True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="seed"):
+        block_bootstrap_stress(bm, block_length=5, n_paths=50, seed=-1)
+
+    # 2) placebo_test rejects bool/negative seed and NaT rebalance_dates
+    with pytest.raises(TypeError, match="seed"):
+        placebo_test(bm, r_ok, e_ok, dates[::10], n_holdings=5, n_trials=10, seed=True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="seed"):
+        placebo_test(bm, r_ok, e_ok, dates[::10], n_holdings=5, n_trials=10, seed=-1)
+    bad_rebal = pd.DatetimeIndex([dates[0], pd.NaT, dates[10]])
+    with pytest.raises(ValueError, match="NaT"):
+        placebo_test(bm, r_ok, e_ok, bad_rebal, n_holdings=5, n_trials=10, seed=42)
+
+    # 3) ablation_compare rejects bool/negative seed even on identical baseline/candidate
+    with pytest.raises(TypeError, match="seed"):
+        ablation_compare(
+            f_ok, f_ok, forward_returns=r_ok, eligible=e_ok, entry_shift=0, horizon=1,
+            method="rank", min_observations=5, min_dates=10, groups=5, nw_lags=0,
+            seed=True,  # type: ignore[arg-type]
+        )
+    with pytest.raises(ValueError, match="seed"):
+        ablation_compare(
+            f_ok, f_ok, forward_returns=r_ok, eligible=e_ok, entry_shift=0, horizon=1,
+            method="rank", min_observations=5, min_dates=10, groups=5, nw_lags=0, seed=-5,
+        )
+
+    # 4) audit_pit_truncation_multi_cutoff validates atol & full_output even when truncated_outputs={}
+    with pytest.raises(ValueError, match="atol"):
+        audit_pit_truncation_multi_cutoff(f_ok, {}, atol=float("nan"))
+    with pytest.raises(TypeError, match="atol"):
+        audit_pit_truncation_multi_cutoff(f_ok, {}, atol=True)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="real numeric dtype"):
+        audit_pit_truncation_multi_cutoff(e_ok, {}, atol=1e-12)
+
+
+def test_r20_staggered_insolvency_preserves_terminal_nav_and_total_return() -> None:
+    """20A: When a staggered_factor_portfolios tranche hits INSOLVENT, the composite path must
+    preserve terminal net_nav=0.0 and finite gross_nav so summarize_portfolios reports
+    total_return=-1.0 and max_drawdown=-1.0 symmetrically with factor_portfolios."""
+    from factor_evaluation.performance import summarize_portfolios
+    from factor_evaluation.portfolios import staggered_factor_portfolios
+
+    dates = pd.bdate_range("2020-01-02", periods=30)
+    assets = [f"A{i:02d}" for i in range(15)]
+    rng = np.random.default_rng(2020)
+    f_ok = pd.DataFrame(rng.standard_normal((30, 15)), index=dates, columns=assets)
+    r_crash = pd.DataFrame(0.001, index=dates, columns=assets)
+    r_crash.iloc[12, :] = -1.0  # total wipeout
+    e_ok = pd.DataFrame(True, index=dates, columns=assets)
+    bm = pd.Series(0.0, index=dates)
+
+    pf = staggered_factor_portfolios(
+        f_ok,
+        asset_returns=r_crash,
+        eligible=e_ok,
+        rebalance_every=10,
+        n_tranches=2,
+        entry_shift=1,
+        groups=5,
+        min_members=2,
+        direction="high",
+        benchmark_returns=bm,
+    )
+    summ = summarize_portfolios(pf, periods_per_year=252, risk_free_annual=0.0, min_periods=2)
+    assert (summ["path_reason"] == "INSOLVENT").all()
+    assert np.allclose(summ["total_return"].to_numpy(dtype=float), -1.0)
+    assert np.allclose(summ["max_drawdown"].to_numpy(dtype=float), -1.0)
+    assert np.all(np.isfinite(summ["gross_total_return"].to_numpy(dtype=float)))

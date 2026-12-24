@@ -281,9 +281,20 @@ def validate_and_sort_time_series(
     name: str,
     *,
     allow_inf: bool = False,
+    expected_type: Literal["any", "series", "dataframe"] = "any",
 ) -> pd.Series | pd.DataFrame:
     """Validate unique index/columns, real numeric dtypes, finite values, tz-naive/non-NaT dates, and sort chronologically."""
-    if not isinstance(obj, (pd.Series, pd.DataFrame)):
+    if expected_type == "series":
+        if not isinstance(obj, pd.Series):
+            raise TypeError(
+                f"Parameter '{name}' must be a pandas Series, got {type(obj).__name__}."
+            )
+    elif expected_type == "dataframe":
+        if not isinstance(obj, pd.DataFrame):
+            raise TypeError(
+                f"Parameter '{name}' must be a pandas DataFrame, got {type(obj).__name__}."
+            )
+    elif not isinstance(obj, (pd.Series, pd.DataFrame)):
         raise TypeError(
             f"Parameter '{name}' must be a pandas Series or DataFrame, got {type(obj).__name__}."
         )
@@ -386,3 +397,16 @@ def descending_score_key(score: float, name: str) -> tuple[int, float, str]:
     if math.isnan(score):
         return (1, 0.0, name)
     return (0, -float(score), name)
+
+
+def validate_naive_timestamp(value: Any, name: str) -> pd.Timestamp:
+    """Parse and validate a non-NaT, timezone-naive pandas Timestamp."""
+    try:
+        ts = pd.Timestamp(value)
+    except Exception as exc:
+        raise ValueError(f"Parameter '{name}' is not a valid timestamp: {value!r}.") from exc
+    if pd.isna(ts):
+        raise ValueError(f"Parameter '{name}' must not be NaT.")
+    if ts.tzinfo is not None:
+        raise ValueError(f"Parameter '{name}' must be timezone-naive.")
+    return ts

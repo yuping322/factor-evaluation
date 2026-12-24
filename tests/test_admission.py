@@ -53,25 +53,6 @@ def _make_hump_panel(seed: int = 404, n_dates: int = 340, n_assets: int = 50):
     return close, factor, elig
 
 
-def test_factor_lifecycle_transitions_and_horizon_scaling() -> None:
-    rng = np.random.default_rng(101)
-    dates = pd.bdate_range("2018-01-01", periods=21 * 36)
-    # Strong first 12m, then dead/negative for 24m
-    ic_good = rng.normal(0.05, 0.03, 21 * 12)
-    ic_dead = rng.normal(-0.02, 0.03, 21 * 24)
-    ic = pd.Series(np.concatenate([ic_good, ic_dead]), index=dates)
-
-    lc = fe.evaluate_factor_lifecycle(ic, watchlist_months=12, retire_months=24, periods_per_month=21)
-    assert lc.state_history.iloc[21 * 12 - 1] == "ACTIVE"
-    assert lc.current_state == "RETIRED"
-    assert lc.consecutive_weak_months >= 12
-
-    # Overlapping 20d IC must scale IR by 1 / sqrt(20), not inflate by sqrt(20)
-    lc_h20 = fe.evaluate_factor_lifecycle(
-        ic, watchlist_months=12, retire_months=24, periods_per_month=21, horizon=20
-    )
-    assert math.isclose(lc_h20.trailing_12m_ir, lc.trailing_12m_ir / math.sqrt(20.0), rel_tol=1e-9)
-    assert math.isclose(lc_h20.trailing_24m_ir, lc.trailing_24m_ir / math.sqrt(20.0), rel_tol=1e-9)
 
 
 def test_audit_factor_admission_main_vs_reject() -> None:
@@ -335,7 +316,6 @@ def test_cross_module_adversarial_edge_cases() -> None:
     """Verify non-positive close sanitization, ineligible-inf masking, collinear WLS, and screening dedup guard."""
     import pytest
 
-    from factor_evaluation import screening
 
     _, _, close, good_factor, _, elig = _make_persistent_panel(seed=808, n_dates=300, n_assets=35)
 
@@ -369,12 +349,6 @@ def test_cross_module_adversarial_edge_cases() -> None:
     assert pfr.n_dates == 0
     assert pfr.pure_returns.isna().all()
 
-    # 5. apply_screening_gates rejects duplicate factor names
-    ic_s = pd.Series(np.random.default_rng(1).normal(0.02, 0.03, len(close)), index=close.index)
-    r1 = screening.evaluate_factor_robustness(ic_s, factor_name="dup_fac")
-    r2 = screening.evaluate_factor_robustness(ic_s * 0.5, factor_name="dup_fac")
-    with pytest.raises(ValueError, match="Duplicate"):
-        screening.apply_screening_gates([r1, r2])
 
 
 def test_framework_level_hygiene_invariants() -> None:
@@ -382,27 +356,6 @@ def test_framework_level_hygiene_invariants() -> None:
     import pytest
 
     _, _, close, good_factor, _, elig = _make_persistent_panel(seed=909, n_dates=260, n_assets=30)
-    dates = close.index
-
-    # 1. evaluate_factor_lifecycle sorts unsorted dates and strips +/-inf without RuntimeWarning
-    ic_unsorted = pd.Series([0.05, np.inf, 0.04, -0.02, -0.03, 0.05], index=dates[[5, 4, 3, 2, 1, 0]])
-    lc = fe.evaluate_factor_lifecycle(ic_unsorted)
-    assert lc.state_history.index.is_monotonic_increasing
-    assert len(lc.state_history) == 5
-
-    # 2. screening.evaluate_factor_robustness exported at top-level and strips +/-inf
-    ic_inf = pd.Series([0.02, 0.03, np.inf, 0.01] * 15, index=dates[:60])
-    rec = fe.evaluate_factor_robustness(ic_inf, factor_name="inf_cleaned")
-    assert np.isfinite(rec.full_mean_ic)
-    assert rec.n_obs == 45
-
-    # 3. cluster_deduplicate NaN score never beats a valid finite score
-    dedup = fe.cluster_deduplicate(
-        {"nan_fac": good_factor, "strong_fac": good_factor * 1.01},
-        scores={"nan_fac": float("nan"), "strong_fac": 2.5},
-        eligible=elig,
-    )
-    assert dedup.kept_factors == ("strong_fac",)
 
     # 4. Fail-fast parameter validation across admission, attribution, and governance
     with pytest.raises(ValueError, match="max_library_corr"):
@@ -419,7 +372,6 @@ def test_framework_level_hygiene_invariants() -> None:
 
 def test_round3_framework_invariants() -> None:
     """Verify canonical axis validation, vectorized rank-IC/exit alignment, and finite weight/plateau guards."""
-    import math
 
     import pytest
 
@@ -450,11 +402,6 @@ def test_round3_framework_invariants() -> None:
     assert math.isclose(base.top_group_cagr, flipped.top_group_cagr, rel_tol=1e-9)
     assert math.isclose(base.top_group_cagr, permed.top_group_cagr, rel_tol=1e-9)
 
-    # 3. cluster_capped_weights rejects NaN, inf, and negative weights instead of redistributing them
-    for bad_w in ({"a": float("nan"), "b": 0.5}, {"a": float("inf"), "b": 0.5}, {"a": -0.1, "b": 0.5}):
-        with pytest.raises(ValueError, match="finite and non-negative"):
-            fe.cluster_capped_weights(bad_w, {"a": "c1", "b": "c2"}, max_cluster_weight=0.6)
-
     # 4. parameter_plateau_check rejects NaN / inf variant metrics and negative max_sharpe_cv
     with pytest.raises(ValueError, match="finite"):
         fe.parameter_plateau_check([0.5, float("nan"), 0.7], [0.1, 0.2, 0.3])
@@ -481,53 +428,14 @@ def test_round5_unified_framework_contract() -> None:
     with pytest.raises(TypeError, match="integer"):
         fe.audit_factor_admission("bool_shift", good_factor, close, eligible=elig, entry_shift=True)  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="finite"):
-        fe.cluster_capped_weights({"a": 0.5, "b": 0.5}, {"a": "c1", "b": "c2"}, max_cluster_weight=float("nan"))
-    with pytest.raises(ValueError, match="finite"):
-        fe.shrunk_ir_weights(
-            pd.DataFrame({"a": [0.02] * 20, "b": [0.01] * 20}, index=close.index[:20]),
-            min_weight=float("nan"),
-            max_weight=0.6,
-        )
-    with pytest.raises(ValueError, match="finite"):
         fe.deflated_sharpe_ratio(ret.iloc[:, 0], num_trials=10, trial_sharpe_std=float("nan"))
     with pytest.raises(ValueError, match="> 0.0"):
         fe.deflated_sharpe_ratio(ret.iloc[:, 0], num_trials=10, trial_sharpe_std=0.0)
-    with pytest.raises(ValueError, match="finite"):
-        fe.factor_crowding_metrics(f_sub, returns=ret, eligible=e_sub, crowding_threshold=float("nan"))
-
-    # 2. factor_crowding_metrics works cleanly for 2 <= z_window < 20 (no min_periods > window crash)
-    crowd_short = fe.factor_crowding_metrics(f_sub.iloc[:40], returns=ret.iloc[:40], eligible=e_sub.iloc[:40], z_window=10)
-    assert len(crowd_short.crowding_score) == 40
-
-    # 3. shrunk_ir_weights sorts unsorted ic_frame chronologically (zero future leak)
-    ic_sorted = pd.DataFrame(
-        {"a": np.linspace(0.01, 0.08, 30), "b": np.linspace(0.05, -0.02, 30)},
-        index=close.index[:30],
-    )
-    ic_rev = ic_sorted.iloc[::-1]
-    w_sorted = fe.shrunk_ir_weights(ic_sorted, max_weight=0.7, min_weight=0.1)
-    w_rev = fe.shrunk_ir_weights(ic_rev, max_weight=0.7, min_weight=0.1)
-    pd.testing.assert_frame_equal(w_sorted, w_rev)
-
     # 4. pure_factor_returns rejects duplicate dates cleanly
     f_dup = pd.concat([f_sub, f_sub.iloc[:1]])
     with pytest.raises(ValueError, match="duplicate"):
         fe.pure_factor_returns(f_dup, ret, eligible=e_sub)
 
-    # 5. screening.cluster_and_deduplicate strips +/-inf before corr so duplicates still cluster
-    ic_base = pd.Series(np.random.default_rng(77).normal(0.03, 0.02, len(close)), index=close.index)
-    ic_copy = ic_base.copy()
-    ic_copy.iloc[10] = np.inf
-    r1 = fe.evaluate_factor_robustness(ic_base, factor_name="f_orig")
-    r2 = fe.evaluate_factor_robustness(ic_copy, factor_name="f_inf_dup")
-    screened = fe.apply_screening_gates([r1, r2])
-    clustered = fe.cluster_and_deduplicate(
-        pd.DataFrame({"f_orig": ic_base, "f_inf_dup": ic_copy}),
-        screened,
-        corr_threshold=0.70,
-        min_periods=50,
-    )
-    assert int(clustered["cluster_id"].nunique()) == 1
 
 
 def test_round6_staggered_and_disjoint_library_gate4() -> None:
@@ -570,15 +478,8 @@ def test_round6_staggered_and_disjoint_library_gate4() -> None:
 
 def test_round7_tz_svd_and_batch_isolation() -> None:
     """Verify strict tz-naive screening contract, ridge=0 SVD stability, and zero-overlap batch isolation."""
-    import pytest
 
     _, _, close, good_factor, _, elig = _make_persistent_panel(seed=949, n_dates=260, n_assets=30)
-
-    # 1. evaluate_factor_robustness strictly rejects timezone-aware DatetimeIndex per unified contract
-    tz_dates = pd.bdate_range("2020-01-01", periods=60, tz="Asia/Shanghai")
-    ic_tz = pd.Series(np.random.default_rng(7).normal(0.02, 0.03, 60), index=tz_dates)
-    with pytest.raises(ValueError, match="timezone"):
-        fe.evaluate_factor_robustness(ic_tz, factor_name="tz_fac")
 
     # 2. audit_factor_batch isolates zero-overlap candidates as REJECT without crashing valid candidates
     old_dates = pd.bdate_range("2010-01-01", periods=40)
@@ -601,7 +502,6 @@ def test_round7_tz_svd_and_batch_isolation() -> None:
 
 def test_round8_final_contract_closure() -> None:
     """Verify final contract closure: inf close with require_long_only=False, bool batch dir, placebo dupes, screening NaN/dupes."""
-    from dataclasses import asdict
 
     import pytest
 
@@ -625,19 +525,3 @@ def test_round8_final_contract_closure() -> None:
     obs_dup = pd.concat([obs, obs.iloc[:1]])
     with pytest.raises(ValueError, match="duplicate"):
         fe.placebo_test(obs_dup, ret, elig.iloc[1:], ret.index[::20], n_trials=20)
-
-    # 4. screening: NaN n_obs degrades cleanly to SHORT_HISTORY; cluster_and_deduplicate rejects duplicate factors
-    ic_df = pd.DataFrame(
-        {"f1": np.random.default_rng(1).normal(0.02, 0.02, 100), "f2": np.random.default_rng(2).normal(0.02, 0.02, 100)},
-        index=close.index[:100],
-    )
-    r1 = fe.evaluate_factor_robustness(ic_df["f1"], factor_name="f1")
-    df_nan = pd.DataFrame([asdict(r1)])
-    df_nan["n_obs"] = np.nan
-    gated = fe.apply_screening_gates(df_nan)
-    assert gated.loc[0, "status"] == "REJECT"
-    assert "SHORT_HISTORY" in str(gated.loc[0, "reject_reasons"])
-
-    scr_dup = pd.concat([gated, gated], ignore_index=True)
-    with pytest.raises(ValueError, match="Duplicate"):
-        fe.cluster_and_deduplicate(ic_df, scr_dup, min_periods=20)

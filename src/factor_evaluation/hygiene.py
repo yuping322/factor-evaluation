@@ -17,6 +17,7 @@ from factor_evaluation._validate import (
     validate_eligible_frame,
     validate_float,
     validate_int,
+    validate_naive_timestamp,
     validate_numeric_frame,
     validate_unique_axes,
     validate_wide_frame_axes,
@@ -176,8 +177,8 @@ def diagnose_lead_lag(
     v_max = validate_int(max_shift, "max_shift", min_value=1)
     v_min_cs = validate_int(min_cross_section, "min_cross_section", min_value=2)
     v_ratio = validate_float(leak_ratio_threshold, "leak_ratio_threshold", min_exclusive=0.0)
-    factor = validate_and_sort_time_series(factor, "factor")
-    period_returns = validate_and_sort_time_series(period_returns, "period_returns")
+    factor = validate_and_sort_time_series(factor, "factor", expected_type="dataframe")
+    period_returns = validate_and_sort_time_series(period_returns, "period_returns", expected_type="dataframe")
     if eligible is not None:
         validate_unique_axes(eligible, "eligible")
 
@@ -256,21 +257,29 @@ def audit_pit_truncation(
 ) -> PitTruncationAuditResult:
     """Verify historical factor/signal outputs up to ``cutoff_date`` do not change when future data is truncated."""
     v_atol = validate_float(atol, "atol", min_value=0.0)
-    full_output = validate_and_sort_time_series(full_output, "full_output", allow_inf=True)
-    truncated_output = validate_and_sort_time_series(truncated_output, "truncated_output", allow_inf=True)
+    full_output = validate_and_sort_time_series(full_output, "full_output", allow_inf=True, expected_type="dataframe")
+    truncated_output = validate_and_sort_time_series(truncated_output, "truncated_output", allow_inf=True, expected_type="dataframe")
     if cutoff_date is None:
-        cutoff = pd.Timestamp(truncated_output.index.max())
+        if len(truncated_output.index) == 0:
+            return PitTruncationAuditResult(pd.NaT, math.nan, 0, 0, False)
+        cutoff = validate_naive_timestamp(truncated_output.index.max(), "cutoff_date")
     else:
-        cutoff = pd.Timestamp(cutoff_date)
+        cutoff = validate_naive_timestamp(cutoff_date, "cutoff_date")
+    if pd.isna(cutoff):
+        return PitTruncationAuditResult(pd.NaT, math.nan, 0, 0, False)
 
-    common_dates = full_output.index.intersection(truncated_output.index)
-    common_dates = common_dates[common_dates <= cutoff].sort_values()
-    common_cols = full_output.columns.intersection(truncated_output.columns)
-    if len(common_dates) == 0 or len(common_cols) == 0:
+    full_dates_le = full_output.index[full_output.index <= cutoff]
+    trunc_dates_le = truncated_output.index[truncated_output.index <= cutoff]
+    # Use union of dates <= cutoff and union of columns so survivorship-dropped assets
+    # or missing historical dates trigger nan_mismatch instead of being silently ignored,
+    # while future-IPO assets (NaN on <= cutoff in full, absent in truncated) stay matched.
+    union_dates = full_dates_le.union(trunc_dates_le).sort_values()
+    union_cols = full_output.columns.union(truncated_output.columns)
+    if len(union_dates) == 0 or len(union_cols) == 0:
         return PitTruncationAuditResult(cutoff, math.nan, 0, 0, False)
 
-    a = full_output.reindex(index=common_dates, columns=common_cols).to_numpy(dtype=np.float64)
-    b = truncated_output.reindex(index=common_dates, columns=common_cols).to_numpy(dtype=np.float64)
+    a = full_output.reindex(index=union_dates, columns=union_cols).to_numpy(dtype=np.float64)
+    b = truncated_output.reindex(index=union_dates, columns=union_cols).to_numpy(dtype=np.float64)
     na_a = np.isnan(a)
     na_b = np.isnan(b)
     nan_mismatch = na_a != na_b
@@ -303,6 +312,10 @@ def audit_pit_truncation_multi_cutoff(
     atol: float = 1e-12,
 ) -> MultiCutoffPitAuditResult:
     """Verify historical outputs across multiple cutoffs to catch late-window lookahead."""
+    v_atol = validate_float(atol, "atol", min_value=0.0)
+    full_output = validate_and_sort_time_series(
+        full_output, "full_output", allow_inf=True, expected_type="dataframe"
+    )
     if not truncated_outputs:
         return MultiCutoffPitAuditResult((), None, math.nan, 0, False)
     results: list[PitTruncationAuditResult] = []
@@ -310,8 +323,8 @@ def audit_pit_truncation_multi_cutoff(
         res = audit_pit_truncation(
             full_output,
             trunc_df,
-            cutoff_date=pd.Timestamp(raw_cutoff),
-            atol=atol,
+            cutoff_date=validate_naive_timestamp(raw_cutoff, "cutoff_date"),
+            atol=v_atol,
         )
         results.append(res)
     results.sort(key=lambda r: r.cutoff_date)
@@ -345,7 +358,7 @@ def audit_return_panel(
 ) -> ReturnPanelAuditResult:
     """Audit a wide return panel for missingness, zero-return padding, infinities, and extremes."""
     v_ext = validate_float(extreme_threshold, "extreme_threshold", min_exclusive=0.0)
-    returns = validate_and_sort_time_series(returns, "returns", allow_inf=True)
+    returns = validate_and_sort_time_series(returns, "returns", allow_inf=True, expected_type="dataframe")
     arr = returns.to_numpy(dtype=np.float64, copy=False)
     total = arr.size
     if total == 0:
@@ -394,7 +407,7 @@ def detect_zero_inflation(
     """Flag factors dominated by exact zeros or a single repeated tie value."""
     v_thr = validate_float(threshold, "threshold", min_exclusive=0.0, max_inclusive=1.0)
     v_min = validate_int(min_cross_section, "min_cross_section", min_value=1)
-    factor = validate_and_sort_time_series(factor, "factor")
+    factor = validate_and_sort_time_series(factor, "factor", expected_type="dataframe")
     f_arr = factor.to_numpy(dtype=np.float64, copy=False)
     e_arr = (
         validate_and_reindex_eligible(eligible, factor.index, factor.columns, "eligible")
@@ -448,8 +461,8 @@ def diagnose_scale_exposure(
     """Measure average cross-sectional Spearman exposure of a factor to market-cap scale."""
     v_thr = validate_float(threshold, "threshold", min_exclusive=0.0, max_inclusive=1.0)
     v_min = validate_int(min_cross_section, "min_cross_section", min_value=2)
-    factor = validate_and_sort_time_series(factor, "factor")
-    market_cap = validate_and_sort_time_series(market_cap, "market_cap")
+    factor = validate_and_sort_time_series(factor, "factor", expected_type="dataframe")
+    market_cap = validate_and_sort_time_series(market_cap, "market_cap", expected_type="dataframe")
     if eligible is not None:
         validate_unique_axes(eligible, "eligible")
 

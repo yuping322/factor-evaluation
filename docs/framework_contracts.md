@@ -51,5 +51,5 @@ python docs/examples/acceptance.py --package
 | L3 研究诊断 | `research`, `orthogonality`, `attribution` | 多期限半衰期（支持 `NON_FINITE_IC` 与 `allow_delayed_onset`）、中性化审计、`purged_oos_split`、正交去重、尾部崩盘相关、纯因子归因与拥挤度 |
 | L4/L5 反过拟合与准入 | `overfit`, `governance` (compat facade), `screening`, `admission` | DSR/PBO/Bootstrap/Placebo/零 RNG 移位安慰剂/FDR、发现集锁定初筛、6 门硬准入与因果结算生命周期 |
 
-- **已弃用并迁出至 `alpha-governor`**：`governance.shrunk_ir_weights` 与 `orthogonality.cluster_capped_weights` 仅保留兼容壳并发出 `DeprecationWarning`，正式实现位于 `alpha_governor.allocator.weights`。
+- **已彻底迁出至 `alpha-governor`**：治理配权函数 `shrunk_ir_weights` 与 `cluster_capped_weights` 已从 `factor-evaluation` 物理移除，唯一正式实现位于 `alpha_governor.governance.weights`；`factor-evaluation` 专注离线评估、反过拟合审计与 `factor_manifest` 签发。
 

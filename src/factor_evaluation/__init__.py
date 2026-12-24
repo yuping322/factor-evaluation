@@ -1,4 +1,4 @@
-"""Cross-sectional equity factor evaluation library (v1.0 / v1.1 hardening)."""
+"""Cross-sectional equity factor evaluation library (v2.0 frozen unconditional referee)."""
 
 from __future__ import annotations
 
@@ -10,29 +10,18 @@ from factor_evaluation.admission import (
     AdmissionGateCheck,
     BatchAdmissionResult,
     FactorAdmissionResult,
-    FactorLifecycleState,
     FactorRouteDecision,
-    LifecycleStatusResult,
     audit_factor_admission,
     audit_factor_batch,
     audit_factor_stream,
     compute_manifest_sha256,
-    evaluate_factor_lifecycle,
     export_admitted_factors_manifest,
     validate_factor_manifest,
 )
 from factor_evaluation.attribution import (
-    FactorCrowdingResult,
     PureFactorReturnResult,
-    factor_crowding_metrics,
     pure_factor_returns,
 )
-from factor_evaluation.conditional import (
-    ConditionalRegimeConfig,
-    ConditionalRegimeResult,
-    evaluate_conditional_regime,
-)
-from factor_evaluation.governance import shrunk_ir_weights
 from factor_evaluation.hygiene import (
     LeadLagDiagnosticResult,
     MultiCutoffPitAuditResult,
@@ -49,14 +38,8 @@ from factor_evaluation.hygiene import (
     signal_quality,
 )
 from factor_evaluation.orthogonality import (
-    ClusterDeduplicationResult,
-    ClusterWeightResult,
     CrossSectionalCorrelationResult,
-    OrthogonalizationResult,
-    cluster_capped_weights,
-    cluster_deduplicate,
     factor_correlation_matrix,
-    orthogonalize_factors,
     tail_crash_correlation,
 )
 from factor_evaluation.overfit import (
@@ -97,7 +80,6 @@ from factor_evaluation.research import (
     discrete_half_life,
     evaluate_horizons,
     neutralization_audit,
-    neutralize_cross_section,
     purged_oos_split,
 )
 from factor_evaluation.results import (
@@ -107,19 +89,10 @@ from factor_evaluation.results import (
     PortfolioParameters,
     PortfolioResult,
 )
-from factor_evaluation.screening import (
-    FactorScreenRecord,
-    ScreeningConfig,
-    apply_screening_gates,
-    cluster_and_deduplicate,
-    evaluate_factor_robustness,
-)
 from factor_evaluation.slices import (
     SliceComparisonResult,
     SliceEvaluationResult,
     compare_slices,
-    dynamic_effectiveness_gate,
-    dynamic_effectiveness_gate_from_result,
     evaluate_slices,
 )
 from factor_evaluation.statistics import (
@@ -128,13 +101,14 @@ from factor_evaluation.statistics import (
     long_short_attribution,
 )
 
+__version__ = "2.0.0"
+
 __all__ = [
+    "__version__",
     "evaluate",
     "long_short_attribution",
     "evaluate_slices",
     "compare_slices",
-    "dynamic_effectiveness_gate",
-    "dynamic_effectiveness_gate_from_result",
     "signal_quality",
     "spearman_1d",
     "diagnose_lead_lag",
@@ -143,7 +117,6 @@ __all__ = [
     "audit_return_panel",
     "detect_zero_inflation",
     "diagnose_scale_exposure",
-    "shrunk_ir_weights",
     "placebo_test",
     "circular_shift_placebo",
     "cross_section_shift_placebo",
@@ -152,13 +125,8 @@ __all__ = [
     "deflated_sharpe_ratio",
     "probability_of_backtest_overfitting",
     "factor_correlation_matrix",
-    "orthogonalize_factors",
-    "cluster_deduplicate",
-    "cluster_capped_weights",
     "tail_crash_correlation",
     "pure_factor_returns",
-    "factor_crowding_metrics",
-    "evaluate_factor_lifecycle",
     "audit_factor_admission",
     "audit_factor_batch",
     "audit_factor_stream",
@@ -168,12 +136,8 @@ __all__ = [
     "ALLOWED_MANIFEST_SCHEMAS",
     "export_admitted_factors_manifest",
     "validate_factor_manifest",
-    "ConditionalRegimeConfig",
-    "ConditionalRegimeResult",
-    "evaluate_conditional_regime",
     "discrete_half_life",
     "evaluate_horizons",
-    "neutralize_cross_section",
     "neutralization_audit",
     "purged_oos_split",
     "ablation_compare",
@@ -212,20 +176,9 @@ __all__ = [
     "DeflatedSharpeResult",
     "PBOResult",
     "CrossSectionalCorrelationResult",
-    "OrthogonalizationResult",
-    "ClusterDeduplicationResult",
-    "ClusterWeightResult",
     "PureFactorReturnResult",
-    "FactorCrowdingResult",
-    "FactorLifecycleState",
     "FactorRouteDecision",
-    "LifecycleStatusResult",
     "AdmissionGateCheck",
     "BatchAdmissionResult",
     "FactorAdmissionResult",
-    "ScreeningConfig",
-    "FactorScreenRecord",
-    "evaluate_factor_robustness",
-    "apply_screening_gates",
-    "cluster_and_deduplicate",
 ]

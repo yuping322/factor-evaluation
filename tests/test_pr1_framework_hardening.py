@@ -8,7 +8,6 @@ import numpy as np
 import pandas as pd
 
 import factor_evaluation as fe
-from factor_evaluation._validate import descending_score_key
 from factor_evaluation.overfit import _shift_placebo_summary
 from factor_evaluation.portfolios import _project_capped_weights, _solve_constrained_weights
 
@@ -155,20 +154,6 @@ def test_portfolios_mixed_int_nan_industry_and_tie_invariant_rank_buffer() -> No
     assert w1.equals(w2)
 
 
-def test_descending_score_key_and_inf_priority() -> None:
-    """+inf must rank FIRST, finite descending, -inf after finite, and NaN last."""
-    items = [("nan_f", math.nan), ("neg_inf", -math.inf), ("fin_2", 2.0), ("pos_inf", math.inf)]
-    ordered = [nm for nm, _ in sorted(items, key=lambda kv: descending_score_key(kv[1], kv[0]))]
-    assert ordered == ["pos_inf", "fin_2", "neg_inf", "nan_f"]
-
-    dates = pd.date_range("2024-01-01", periods=30, freq="B")
-    ic_df = pd.DataFrame(
-        {"weak": np.arange(30, dtype=float), "perfect": np.arange(30, dtype=float)}, index=dates
-    )
-    dedup = fe.cluster_deduplicate(
-        ic_df, scores={"weak": 1.0, "perfect": math.inf}, mode="ic_series", corr_threshold=0.7
-    )
-    assert dedup.kept_factors == ("perfect",)
 
 
 def test_overfit_shift_placebo_z_score_and_override() -> None:
@@ -243,11 +228,3 @@ def test_unified_scale_invariant_2d_correlations_across_modules() -> None:
     assert math.isnan(_fast_panel_ic_mean(x_const, y_rand, mask, min_cross_section=5, method="pearson"))
     assert np.all(np.isnan(_vectorized_masked_corr(x_const, y_rand, mask, method="pearson")))
 
-    dates = pd.date_range("2024-01-01", periods=30, freq="B")
-    a = np.full(30, 1e10)
-    a[0] += 1e-5
-    b = rng.normal(size=30)
-    ic_df = pd.DataFrame({"a": a, "b": b}, index=dates)
-    for m in ("spearman", "pearson"):
-        dedup = fe.cluster_deduplicate(ic_df, mode="ic_series", method=m, corr_threshold=0.7, min_periods=5)
-        assert math.isnan(float(dedup.correlation_matrix.loc["a", "b"]))
