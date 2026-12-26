@@ -2,13 +2,18 @@
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
+
 import numpy as np
 import pandas as pd
 import pytest
 
 from factor_evaluation.admission import (
+    _deserialize_admission_result,
     audit_factor_admission,
     audit_factor_batch,
+    audit_factor_stream,
     export_admitted_factors_manifest,
     validate_factor_manifest,
 )
@@ -194,3 +199,146 @@ def test_high_attack_sparse_relaxes_default_min_monotonicity_for_right_tail_spik
     )
     assert "min_mono=0.95" in g6_override.detail
     assert not res_strict_override.admitted
+
+
+def test_high_attack_sparse_stream_parity_fdr_waiver_and_checkpoint_resume(
+    tmp_path: Path,
+) -> None:
+    """audit_factor_stream must waive batch FDR for high_attack_sparse and preserve profile across checkpoint resume."""
+    factor, close, eligible, style_df = _make_sparse_gated_panel(seed=7)
+    ckpt = tmp_path / "ha_stream.jsonl"
+
+    # Force BY-adjusted q > 0.05 via large total_trials to verify FDR waiver in stream mode
+    stream_first = audit_factor_stream(
+        ["ha_sparse_champ"],
+        loader=lambda _: factor,
+        close=close,
+        eligible=eligible,
+        directions={"ha_sparse_champ": 1},
+        primary_horizon=20,
+        rebalance_every=20,
+        style_controls={"size": style_df},
+        fdr_method="BY",
+        fdr_alpha=0.05,
+        total_trials=100_000,
+        checkpoint_path=ckpt,
+        profile="high_attack_sparse",
+    )
+    assert "ha_sparse_champ" in stream_first.main_pool
+    assert stream_first.results["ha_sparse_champ"].profile == "high_attack_sparse"
+
+    # Resume from checkpoint: profile must survive JSONL deserialization and manifest export
+    stream_resumed = audit_factor_stream(
+        ["ha_sparse_champ"],
+        loader=lambda _: factor,
+        close=close,
+        eligible=eligible,
+        directions={"ha_sparse_champ": 1},
+        primary_horizon=20,
+        rebalance_every=20,
+        style_controls={"size": style_df},
+        fdr_method="BY",
+        fdr_alpha=0.05,
+        total_trials=100_000,
+        checkpoint_path=ckpt,
+        profile="high_attack_sparse",
+    )
+    assert "ha_sparse_champ" in stream_resumed.main_pool
+    assert stream_resumed.results["ha_sparse_champ"].profile == "high_attack_sparse"
+    manifest = export_admitted_factors_manifest(stream_resumed, include_metrics=True)
+    assert validate_factor_manifest(manifest) == []
+    assert manifest["factors"]["ha_sparse_champ"]["profile"] == "high_attack_sparse"
+
+    # Resuming a high_attack_sparse checkpoint under standard profile must fail closed
+    with pytest.raises(ValueError, match="does not match requested profile"):
+        audit_factor_stream(
+            ["ha_sparse_champ"],
+            loader=lambda _: factor,
+            close=close,
+            eligible=eligible,
+            checkpoint_path=ckpt,
+            profile="standard",
+        )
+
+
+def test_high_attack_sparse_stream_invalid_profile_fails_fast_even_with_isolation() -> None:
+    """Invalid profile in audit_factor_stream must raise ValueError upfront, not be swallowed by isolate_candidate_errors."""
+    factor, close, eligible, _ = _make_sparse_gated_panel(n_days=80, n_assets=20)
+    with pytest.raises(ValueError, match="profile"):
+        audit_factor_stream(
+            ["x"],
+            loader=lambda _: factor,
+            close=close,
+            eligible=eligible,
+            isolate_candidate_errors=True,
+            profile="unknown",  # type: ignore[arg-type]
+        )
+
+
+def test_high_attack_sparse_checkpoint_corrupt_profile_rejected(tmp_path: Path) -> None:
+    """Corrupted profile field in JSONL checkpoint must fail closed during deserialization."""
+    factor, close, eligible, style_df = _make_sparse_gated_panel(seed=7)
+    res = audit_factor_admission(
+        "ha_sparse_champ",
+        factor,
+        close,
+        eligible=eligible,
+        primary_horizon=20,
+        rebalance_every=20,
+        direction=1,
+        style_controls={"size": style_df},
+        profile="high_attack_sparse",
+    )
+    payload = res.to_dict()
+    assert _deserialize_admission_result(payload).profile == "high_attack_sparse"
+
+    bad_payload = dict(payload)
+    bad_payload["profile"] = "bogus_profile"
+    with pytest.raises(ValueError, match="Invalid checkpoint profile"):
+        _deserialize_admission_result(bad_payload)
+
+    ckpt = tmp_path / "corrupt.jsonl"
+    ckpt.write_text(json.dumps(bad_payload) + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="Invalid checkpoint profile"):
+        audit_factor_stream(
+            ["ha_sparse_champ"],
+            loader=lambda _: factor,
+            close=close,
+            eligible=eligible,
+            checkpoint_path=ckpt,
+            profile="high_attack_sparse",
+        )
+
+
+def test_high_attack_sparse_isolated_error_preserves_profile_across_resume(tmp_path: Path) -> None:
+    """Isolated candidate errors under high_attack_sparse must preserve profile so checkpoint resume stays consistent."""
+    _, close, eligible, _ = _make_sparse_gated_panel(n_days=80, n_assets=20)
+    ckpt = tmp_path / "err_stream.jsonl"
+
+    def _bad_loader(_: str) -> pd.DataFrame:
+        raise RuntimeError("corrupt source panel")
+
+    res1 = audit_factor_stream(
+        ["broken_cand"],
+        loader=_bad_loader,
+        close=close,
+        eligible=eligible,
+        isolate_candidate_errors=True,
+        checkpoint_path=ckpt,
+        profile="high_attack_sparse",
+    )
+    assert res1.results["broken_cand"].route == "REJECT"
+    assert res1.results["broken_cand"].profile == "high_attack_sparse"
+
+    # Resuming with same profile succeeds cleanly without false profile mismatch
+    res2 = audit_factor_stream(
+        ["broken_cand"],
+        loader=_bad_loader,
+        close=close,
+        eligible=eligible,
+        isolate_candidate_errors=True,
+        checkpoint_path=ckpt,
+        profile="high_attack_sparse",
+    )
+    assert res2.results["broken_cand"].route == "REJECT"
+    assert res2.results["broken_cand"].profile == "high_attack_sparse"

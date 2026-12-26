@@ -1301,7 +1301,7 @@ def audit_factor_admission(
     identical tradable timing.
     """
     factor_name = validate_non_empty_str(factor_name, "factor_name")
-    if profile not in VALID_ADMISSION_PROFILES:
+    if not isinstance(profile, str) or profile not in VALID_ADMISSION_PROFILES:
         raise ValueError(
             f"profile must be one of {VALID_ADMISSION_PROFILES}, got {profile!r}"
         )
@@ -2484,6 +2484,8 @@ def _error_reject_result(
     name: str,
     exc: BaseException,
     direction: Literal[1, -1] | None,
+    *,
+    profile: AdmissionProfile = "standard",
 ) -> FactorAdmissionResult:
     eff_d: Literal[1, -1] = direction if direction is not None else 1
     return FactorAdmissionResult(
@@ -2508,6 +2510,7 @@ def _error_reject_result(
         effective_direction=eff_d,
         non_overlapping_tstat=0.0,
         non_overlapping_pvalue=1.0,
+        profile=profile,
     )
 
 
@@ -2555,7 +2558,7 @@ def audit_factor_batch(
         audit_kwargs.setdefault("max_top_group_drop", 0.005)
         audit_kwargs.setdefault("require_overlay_cost_pass", True)
 
-    if profile not in VALID_ADMISSION_PROFILES:
+    if not isinstance(profile, str) or profile not in VALID_ADMISSION_PROFILES:
         raise ValueError(
             f"profile must be one of {VALID_ADMISSION_PROFILES}, got {profile!r}"
         )
@@ -2703,9 +2706,10 @@ def audit_factor_batch(
     for name in ordered_names:
         cand_dir = directions.get(name, global_dir) if directions else global_dir
         if name in errored_candidates:
-            res = _error_reject_result(name, errored_candidates[name], cand_dir)
+            res = _error_reject_result(name, errored_candidates[name], cand_dir, profile=profile)
         elif name in no_overlap_names:
             eff_d: Literal[1, -1] = cand_dir if cand_dir is not None else 1
+            default_min_cov = 0.01 if profile == "high_attack_sparse" else 0.70
             res = FactorAdmissionResult(
                 factor_name=name,
                 admitted=False,
@@ -2715,7 +2719,7 @@ def audit_factor_batch(
                         name="gate1_coverage",
                         passed=False,
                         metric_value=0.0,
-                        threshold=float(audit_kwargs.get("min_coverage", 0.70)),
+                        threshold=float(audit_kwargs.get("min_coverage", default_min_cov)),
                         detail="no overlapping dates or assets with close/eligible",
                     ),
                 ),
@@ -2728,6 +2732,7 @@ def audit_factor_batch(
                 effective_direction=eff_d,
                 non_overlapping_tstat=0.0,
                 non_overlapping_pvalue=1.0,
+                profile=profile,
             )
         else:
             trunc_df = truncated_candidates.get(name) if truncated_candidates else None
@@ -2751,7 +2756,7 @@ def audit_factor_batch(
             except Exception as exc:
                 if not isolate_candidate_errors:
                     raise
-                res = _error_reject_result(name, exc, cand_dir)
+                res = _error_reject_result(name, exc, cand_dir, profile=profile)
 
         raw_results[name] = res
         eff_p = (
@@ -2854,6 +2859,14 @@ def _build_batch_admission_result(
     )
 
 
+def _parse_checkpoint_profile(raw: Any) -> AdmissionProfile:
+    if not isinstance(raw, str) or raw not in VALID_ADMISSION_PROFILES:
+        raise ValueError(
+            f"Invalid checkpoint profile={raw!r}; expected one of {VALID_ADMISSION_PROFILES}."
+        )
+    return "high_attack_sparse" if raw == "high_attack_sparse" else "standard"
+
+
 def _deserialize_admission_result(obj: Mapping[str, Any]) -> FactorAdmissionResult:
     gates = tuple(
         AdmissionGateCheck(
@@ -2915,6 +2928,7 @@ def _deserialize_admission_result(obj: Mapping[str, Any]) -> FactorAdmissionResu
         ),
         eval_window_days=int(obj.get("eval_window_days", 0)),
         short_horizon_pvalue=_f("short_horizon_pvalue"),
+        profile=_parse_checkpoint_profile(obj.get("profile", "standard")),
     )
 
 
@@ -2949,6 +2963,7 @@ def audit_factor_stream(
     strict_mode: bool = False,
     isolate_candidate_errors: bool = True,
     checkpoint_path: str | Path | None = None,
+    profile: AdmissionProfile = "standard",
     **audit_kwargs: Any,
 ) -> BatchAdmissionResult:
     """Constant-memory streaming admission for large (1,000-3,000+) factor libraries.
@@ -2966,6 +2981,10 @@ def audit_factor_stream(
         audit_kwargs.setdefault("max_top_group_drop", 0.005)
         audit_kwargs.setdefault("require_overlay_cost_pass", True)
 
+    if not isinstance(profile, str) or profile not in VALID_ADMISSION_PROFILES:
+        raise ValueError(
+            f"profile must be one of {VALID_ADMISSION_PROFILES}, got {profile!r}"
+        )
     if fdr_method not in ("BH", "BY"):
         raise ValueError(f"fdr_method must be 'BH' or 'BY', got {fdr_method!r}")
     if fdr_alpha is not None:
@@ -3062,6 +3081,11 @@ def audit_factor_stream(
         cand_dir = directions.get(name, global_dir) if directions else global_dir
         if name in cached_results:
             res = cached_results[name]
+            if res.profile != profile:
+                raise ValueError(
+                    f"Checkpoint entry for {name!r} has profile={res.profile!r}, "
+                    f"which does not match requested profile={profile!r}."
+                )
             raw_results[name] = res
             is_overlay_cand = res.route == "ENTRY_OVERLAY" or any(
                 g.name == "gate6_overlay_tradability" and g.passed for g in res.gates
@@ -3083,7 +3107,7 @@ def audit_factor_stream(
                         UserWarning,
                         stacklevel=2,
                     )
-                    res = _error_reject_result(name, exc, cand_dir)
+                    res = _error_reject_result(name, exc, cand_dir, profile=profile)
                     raw_results[name] = res
                     raw_pvals[name] = 1.0
                     if ckpt_file is not None:
@@ -3108,12 +3132,13 @@ def audit_factor_stream(
                 direction=cand_dir,
                 truncated_factor=trunc_df,
                 precomputed_asset_returns=precomputed_mtm,
+                profile=profile,
                 **audit_kwargs,
             )
         except Exception as exc:
             if not isolate_candidate_errors:
                 raise
-            res = _error_reject_result(name, exc, cand_dir)
+            res = _error_reject_result(name, exc, cand_dir, profile=profile)
 
         raw_results[name] = res
         eff_p = (
@@ -3147,7 +3172,7 @@ def audit_factor_stream(
         res = raw_results[name]
         was_admitted = res.admitted
         q_val = float(fdr_q_map.get(name, 1.0))
-        if fdr_alpha is not None and res.admitted and q_val > fdr_alpha:
+        if fdr_alpha is not None and profile == "standard" and res.admitted and q_val > fdr_alpha:
             fdr_gate = AdmissionGateCheck(
                 name="gate_batch_fdr",
                 passed=False,
