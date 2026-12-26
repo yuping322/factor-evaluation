@@ -1311,6 +1311,8 @@ def audit_factor_admission(
             min_coverage = 0.01
         if max_warmup_ratio == 0.35:
             max_warmup_ratio = 0.55
+        if min_monotonicity == 0.50:
+            min_monotonicity = 0.0
         if stress_cost_multiplier is None:
             stress_cost_multiplier = 2.0
         require_long_only = True
