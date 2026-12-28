@@ -530,6 +530,10 @@ def test_deserialize_admission_result_rejects_bool_and_non_finite_numeric_fields
         {**base_rec, "eval_window_days": False},
         {**base_rec, "lifecycle_state": ""},
         {**base_rec, "gates": [{"name": "g1", "passed": True, "metric_value": "NaN", "threshold": 0.5}]},
+        {**base_rec, "group_cagrs": [True]},
+        {**base_rec, "group_cagrs": ["Infinity"]},
+        {**base_rec, "conditional_icir_by_regime": {"bull": True}},
+        {**base_rec, "conditional_icir_by_regime": {"bull": "NaN"}},
     ]
     for bad in bad_variants:
         with pytest.raises(ValueError):
@@ -580,3 +584,69 @@ def test_stream_vs_batch_priority_order_parity_with_no_overlap_and_negative_icir
     )
     assert list(batch_res.summary["factor_name"]) == list(stream_res.summary["factor_name"])
     assert list(stream_res.summary["factor_name"]) == ["a_neg_icir", "z_no_overlap"]
+
+
+def test_stream_checkpoint_resume_error_priority_and_bool_no_overlap_parity(tmp_path: Path) -> None:
+    from factor_evaluation.admission import audit_factor_batch, audit_factor_stream
+
+    rng = np.random.default_rng(13)
+    idx = pd.date_range("2020-01-01", periods=60, freq="B")
+    cols = [f"S{i}" for i in range(12)]
+    ret = pd.DataFrame(rng.normal(0.0005, 0.015, size=(60, 12)), index=idx, columns=cols)
+    close = (1.0 + ret).cumprod() * 100.0
+    elig = pd.DataFrame(True, index=idx, columns=cols)
+    bench = ret.mean(axis=1)
+
+    fwd5 = close.shift(-6) / close.shift(-1) - 1.0
+    noise = pd.DataFrame(rng.normal(0.0, 0.02, size=fwd5.shape), index=idx, columns=cols)
+    neg_fac = -fwd5.fillna(0.0) + noise
+    bool_no_ov = pd.DataFrame(
+        True,
+        index=pd.date_range("2010-01-01", periods=10, freq="B"),
+        columns=cols,
+    )
+    cands = {"a_bool_no_ov": bool_no_ov, "b_neg_icir": neg_fac}
+    ckpt = tmp_path / "stream_ckpt.jsonl"
+
+    batch_res = audit_factor_batch(
+        cands,
+        close,
+        eligible=elig,
+        benchmark_returns=bench,
+        direction=1,
+        primary_horizon=5,
+        min_cross_section=5,
+        isolate_candidate_errors=True,
+    )
+    first_stream = audit_factor_stream(
+        list(cands.keys()),
+        lambda k: cands[k],
+        close,
+        eligible=elig,
+        benchmark_returns=bench,
+        direction=1,
+        primary_horizon=5,
+        min_cross_section=5,
+        isolate_candidate_errors=True,
+        checkpoint_path=ckpt,
+    )
+    resumed_stream = audit_factor_stream(
+        list(cands.keys()),
+        lambda k: (_ for _ in ()).throw(AssertionError("should load from checkpoint")),
+        close,
+        eligible=elig,
+        benchmark_returns=bench,
+        direction=1,
+        primary_horizon=5,
+        min_cross_section=5,
+        isolate_candidate_errors=True,
+        checkpoint_path=ckpt,
+    )
+
+    assert batch_res.results["a_bool_no_ov"].gates[0].name == "gate0_data_hygiene"
+    assert first_stream.results["a_bool_no_ov"].gates[0].name == "gate0_data_hygiene"
+    assert resumed_stream.results["a_bool_no_ov"].gates[0].name == "gate0_data_hygiene"
+    assert list(batch_res.summary["factor_name"]) == ["b_neg_icir", "a_bool_no_ov"]
+    assert list(first_stream.summary["factor_name"]) == ["b_neg_icir", "a_bool_no_ov"]
+    assert list(resumed_stream.summary["factor_name"]) == ["b_neg_icir", "a_bool_no_ov"]
+

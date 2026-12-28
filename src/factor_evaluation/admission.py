@@ -3114,7 +3114,8 @@ def _deserialize_admission_result(obj: Mapping[str, Any]) -> FactorAdmissionResu
         long_short_spread=_f("long_short_spread"),
         quantile_monotonicity=_f("quantile_monotonicity"),
         group_cagrs=tuple(
-            float("nan") if x is None else float(x) for x in obj.get("group_cagrs", [])
+            float("nan") if x is None else _strict_float(x, f"group_cagrs[{i}]")
+            for i, x in enumerate(obj.get("group_cagrs", []))
         ),
         non_overlapping_tstat=_f("non_overlapping_tstat"),
         non_overlapping_pvalue=_f("non_overlapping_pvalue", 1.0),
@@ -3127,7 +3128,11 @@ def _deserialize_admission_result(obj: Mapping[str, Any]) -> FactorAdmissionResu
         regime_affinity=_strict_int("regime_affinity", 0),
         conditional_icir_by_regime=(
             {
-                str(k): (float("nan") if v is None else float(v))
+                str(k): (
+                    float("nan")
+                    if v is None
+                    else _strict_float(v, f"conditional_icir_by_regime[{k!r}]")
+                )
                 for k, v in obj["conditional_icir_by_regime"].items()
             }
             if isinstance(obj.get("conditional_icir_by_regime"), Mapping)
@@ -3367,6 +3372,7 @@ def audit_factor_stream(
                         UserWarning,
                         stacklevel=2,
                     )
+                    stream_errored_names.add(name)
                     res = _error_reject_result(name, exc, cand_dir, profile=profile)
                     raw_results[name] = res
                     raw_pvals[name] = 1.0
@@ -3379,6 +3385,8 @@ def audit_factor_stream(
         try:
             f_df = loader(name)
             validate_wide_frame_axes(f_df, f"factor[{name!r}]")
+            for _col, _dt in zip(f_df.columns, f_df.dtypes, strict=True):
+                validate_real_numeric_dtype(_dt, f"factor[{name!r}][{_col!r}]")
             if not _has_panel_overlap(f_df, close, eligible, regime_mask=rm_sorted_opt):
                 stream_no_overlap_names.add(name)
                 res = _no_overlap_reject_result(
@@ -3442,7 +3450,7 @@ def audit_factor_stream(
             or (
                 len(r.gates) == 1
                 and (
-                    r.gates[0].name == "error"
+                    r.gates[0].name == "gate0_data_hygiene"
                     or r.gates[0].detail == "no overlapping dates or assets with close/eligible"
                 )
             )
