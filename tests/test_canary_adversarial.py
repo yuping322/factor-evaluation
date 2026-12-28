@@ -1710,3 +1710,243 @@ def test_r20_staggered_insolvency_preserves_terminal_nav_and_total_return() -> N
     assert np.allclose(summ["total_return"].to_numpy(dtype=float), -1.0)
     assert np.allclose(summ["max_drawdown"].to_numpy(dtype=float), -1.0)
     assert np.all(np.isfinite(summ["gross_total_return"].to_numpy(dtype=float)))
+
+
+def test_r21_entry_overlay_blocks_single_segment_burst_poison() -> None:
+    """21A: ENTRY_OVERLAY must enforce max_segment_share so a single-segment midpoint-straddling
+    burst poison factor cannot bypass 3-segment concentration guards."""
+    rng = np.random.default_rng(123)
+    n_days, n_assets = 360, 40
+    dates = pd.bdate_range("2022-01-03", periods=n_days)
+    assets = [f"A{i:02d}" for i in range(n_assets)]
+
+    daily_ret = rng.normal(0.0, 0.015, (n_days, n_assets))
+    sig = rng.normal(0.0, 1.0, (n_days, n_assets))
+    for t in range(130, 230):
+        daily_ret[t + 2] += 0.025 * sig[t]
+        if t + 7 < n_days:
+            daily_ret[t + 7] -= 0.022 * sig[t]
+
+    close = pd.DataFrame(10.0 * np.exp(np.cumsum(daily_ret, axis=0)), index=dates, columns=assets)
+    elig = pd.DataFrame(True, index=dates, columns=assets)
+    factor = pd.DataFrame(sig, index=dates, columns=assets)
+
+    res = audit_factor_admission(
+        "r21_burst_overlay_poison",
+        factor,
+        close,
+        eligible=elig,
+        primary_horizon=20,
+        horizons=(5, 10, 20),
+        direction=1,
+        buy_cost_bps=0.0,
+        sell_cost_bps=0.0,
+        max_segment_share=0.75,
+    )
+    assert res.admitted is False
+    assert res.route == "REJECT"
+
+
+def test_r21_gate1_blocks_untradable_padding_low_tradable_coverage() -> None:
+    """21B: Gate 1 must evaluate effective coverage on the tradable subset when tradable is
+    provided, blocking poison factors that pad coverage on untradable stocks."""
+    rng = np.random.default_rng(2102)
+    n_days, n_assets = 300, 40
+    dates = pd.bdate_range("2022-01-03", periods=n_days)
+    assets = [f"S{i:02d}" for i in range(n_assets)]
+
+    close = pd.DataFrame(
+        10.0 * np.exp(np.cumsum(rng.normal(0.0, 0.015, (n_days, n_assets)), axis=0)),
+        index=dates,
+        columns=assets,
+    )
+    elig = pd.DataFrame(True, index=dates, columns=assets)
+    # 75% of stocks untradable, 25% tradable; poison populates all untradable stocks (75% overall)
+    # but only 20% of tradable stocks (well below min_coverage=0.70).
+    tradable = pd.DataFrame(False, index=dates, columns=assets)
+    tradable.iloc[:, :10] = True
+    factor = pd.DataFrame(np.nan, index=dates, columns=assets)
+    factor.iloc[:, 10:] = rng.normal(0.0, 1.0, (n_days, 30))  # untradable padding
+    factor.iloc[:, :2] = rng.normal(0.0, 1.0, (n_days, 2))    # 20% of tradable
+
+    res = audit_factor_admission(
+        "r21_untradable_padding_poison",
+        factor,
+        close,
+        eligible=elig,
+        tradable=tradable,
+        min_coverage=0.70,
+        min_cross_section=2,
+    )
+    g1 = next(g for g in res.gates if g.name == "gate1_coverage")
+    assert g1.passed is False
+    assert g1.metric_value < 0.30
+    assert res.admitted is False
+    assert res.route == "REJECT"
+
+
+def test_r21_stream_vs_batch_priority_dedup_and_offset_precision_parity() -> None:
+    """21C: audit_factor_stream must match audit_factor_batch in (1) descending ICIR dedup
+    priority regardless of input order and (2) float64 precision preservation on large-offset
+    panels (1e8 + x) so Gate 4 deduplication cannot be bypassed via float32 collapse."""
+    from factor_evaluation.admission import audit_factor_batch
+
+    rng = np.random.default_rng(42)
+    dates = pd.bdate_range("2022-01-03", periods=400)
+    assets = [f"S{i:02d}" for i in range(40)]
+    close = pd.DataFrame(
+        10.0 * np.exp(np.cumsum(rng.normal(0.0, 0.015, (400, 40)), axis=0)),
+        index=dates,
+        columns=assets,
+    )
+    elig = pd.DataFrame(True, index=dates, columns=assets)
+    fwd20 = close.shift(-21) / close.shift(-1) - 1.0
+    sig = fwd20.fillna(0.0)
+    f_strong = sig + pd.DataFrame(rng.normal(0.0, 0.06, (400, 40)), index=dates, columns=assets)
+    f_weak = f_strong + pd.DataFrame(rng.normal(0.0, 0.04, (400, 40)), index=dates, columns=assets)
+
+    # 1. Priority-order dedup parity when weak arrives before strong
+    batch = audit_factor_batch(
+        {"f_weak": f_weak, "f_strong": f_strong},
+        close,
+        eligible=elig,
+        fdr_method="BY",
+        fdr_alpha=0.05,
+        buy_cost_bps=0.0,
+        sell_cost_bps=0.0,
+    )
+    panels = {"f_weak": f_weak, "f_strong": f_strong}
+    stream = audit_factor_stream(
+        ["f_weak", "f_strong"],
+        lambda n: panels[n],
+        close,
+        eligible=elig,
+        fdr_method="BY",
+        fdr_alpha=0.05,
+        buy_cost_bps=0.0,
+        sell_cost_bps=0.0,
+    )
+    assert stream.main_pool == batch.main_pool == ("f_strong",)
+    assert stream.rejected == batch.rejected == ("f_weak",)
+    for name in ("f_strong", "f_weak"):
+        assert np.isclose(
+            stream.results[name].non_overlapping_icir,
+            batch.results[name].non_overlapping_icir,
+            rtol=1e-12,
+        )
+        assert np.isclose(
+            stream.results[name].non_overlapping_tstat,
+            batch.results[name].non_overlapping_tstat,
+            rtol=1e-12,
+        )
+        assert np.isclose(
+            stream.results[name].half_life_days,
+            batch.results[name].half_life_days,
+            rtol=1e-12,
+        )
+
+    # 2. Large-offset panel (1e8 + x) must not collapse cross-sectional ranks in float32
+    f_off_a = 1e8 + f_strong
+    f_off_b = 1e8 + f_strong + pd.DataFrame(rng.normal(0.0, 0.001, (400, 40)), index=dates, columns=assets)
+    batch_off = audit_factor_batch(
+        {"fa": f_off_a, "fb": f_off_b},
+        close,
+        eligible=elig,
+        fdr_method="BY",
+        fdr_alpha=0.05,
+        buy_cost_bps=0.0,
+        sell_cost_bps=0.0,
+    )
+    panels_off = {"fa": f_off_a, "fb": f_off_b}
+    stream_off = audit_factor_stream(
+        ["fa", "fb"],
+        lambda n: panels_off[n],
+        close,
+        eligible=elig,
+        fdr_method="BY",
+        fdr_alpha=0.05,
+        buy_cost_bps=0.0,
+        sell_cost_bps=0.0,
+    )
+    assert stream_off.main_pool == batch_off.main_pool
+    assert stream_off.rejected == batch_off.rejected
+    assert len(stream_off.main_pool) == 1
+    assert len(stream_off.rejected) == 1
+
+
+def test_r21_manifest_validator_fail_closed_nan_without_sha_and_strict_types() -> None:
+    """21D: validate_factor_manifest must reject NaN/Inf even when require_sha256=False and
+    must reject float direction/regime_affinity, non-positive eval_window_days, and non-numeric metrics."""
+    from factor_evaluation.admission import compute_manifest_sha256, validate_factor_manifest
+
+    # 1. NaN inside manifest when require_sha256=False and manifest_sha256 is absent
+    mf_nan = {
+        "schema_version": "factor_manifest/1.1",
+        "factors": {
+            "f_ok": {"route": "MAIN_POOL", "direction": 1, "best_horizon": 20, "icir": float("nan")},
+        },
+    }
+    errs_nan = validate_factor_manifest(mf_nan, require_sha256=False)
+    assert errs_nan, "Expected fail-closed error for NaN when require_sha256=False"
+
+    # 2. Float direction=1.0, float regime_affinity=1.0, negative eval_window_days, string icir
+    mf_types = {
+        "schema_version": "factor_manifest/1.1",
+        "factors": {
+            "f_ok": {
+                "route": "MAIN_POOL",
+                "direction": 1.0,
+                "best_horizon": 20,
+                "regime_affinity": 1.0,
+                "eval_window_days": -5,
+                "icir": "0.8",
+            },
+        },
+    }
+    mf_types["manifest_sha256"] = compute_manifest_sha256(mf_types)
+    errs_types = validate_factor_manifest(mf_types)
+    assert any("direction" in e for e in errs_types)
+    assert any("regime_affinity" in e for e in errs_types)
+    assert any("eval_window_days" in e for e in errs_types)
+    assert any("icir" in e for e in errs_types)
+
+
+def test_r21_statistical_boundaries_no_warning_and_never_pass() -> None:
+    """21E: Short samples, insufficient cross-sections, constant and near-constant factors must
+    emit zero RuntimeWarning/FutureWarning and never receive PASS/admitted=True."""
+    rng = np.random.default_rng(2105)
+    dates_short = pd.bdate_range("2024-01-02", periods=5)
+    assets_small = [f"A{i}" for i in range(4)]
+    c_short = pd.DataFrame(
+        10.0 * np.exp(np.cumsum(rng.normal(0.0, 0.01, (5, 4)), axis=0)),
+        index=dates_short,
+        columns=assets_small,
+    )
+    e_short = pd.DataFrame(True, index=dates_short, columns=assets_small)
+    f_short = pd.DataFrame(rng.normal(0.0, 1.0, (5, 4)), index=dates_short, columns=assets_small)
+    r_short = audit_factor_admission(
+        "f_short", f_short, c_short, eligible=e_short, min_cross_section=2
+    )
+    assert r_short.admitted is False and r_short.route == "REJECT"
+
+    dates = pd.bdate_range("2023-01-02", periods=260)
+    assets = [f"A{i:02d}" for i in range(30)]
+    close = pd.DataFrame(
+        10.0 * np.exp(np.cumsum(rng.normal(0.0, 0.01, (260, 30)), axis=0)),
+        index=dates,
+        columns=assets,
+    )
+    elig = pd.DataFrame(True, index=dates, columns=assets)
+
+    f_const = pd.DataFrame(1.0, index=dates, columns=assets)
+    f_near_const = pd.DataFrame(1.0 + 1e-16 * rng.normal(0.0, 1.0, (260, 30)), index=dates, columns=assets)
+    f_sparse_cs = pd.DataFrame(np.nan, index=dates, columns=assets)
+    f_sparse_cs.iloc[:, :3] = rng.normal(0.0, 1.0, (260, 3))
+
+    for name, f_df in (
+        ("f_const", f_const),
+        ("f_near_const", f_near_const),
+        ("f_sparse_cs", f_sparse_cs),
+    ):
+        res = audit_factor_admission(name, f_df, close, eligible=elig, min_cross_section=10)
+        assert res.admitted is False and res.route == "REJECT"

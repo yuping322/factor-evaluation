@@ -244,19 +244,20 @@ def validate_factor_manifest(
         errors.append(f"Unsupported schema_version={sv!r}; expected {ALLOWED_MANIFEST_SCHEMAS}")
 
     digest = raw.get("manifest_sha256")
+    expected: str | None = None
+    try:
+        expected = compute_manifest_sha256(raw)
+    except (TypeError, ValueError) as exc:
+        errors.append(f"Manifest contains non-canonical/non-JSON values: {exc}")
+
     if digest is None:
         if require_sha256:
             errors.append("Missing required 'manifest_sha256' tamper-detection digest")
-    else:
-        try:
-            expected = compute_manifest_sha256(raw)
-        except (TypeError, ValueError) as exc:
-            errors.append(f"Manifest contains non-canonical/non-JSON values: {exc}")
-        else:
-            if not isinstance(digest, str) or digest != expected:
-                errors.append(
-                    f"manifest_sha256 tamper mismatch: got {digest!r}, expected {expected!r}"
-                )
+    elif expected is not None:
+        if not isinstance(digest, str) or digest != expected:
+            errors.append(
+                f"manifest_sha256 tamper mismatch: got {digest!r}, expected {expected!r}"
+            )
 
     factors = raw.get("factors")
     if not isinstance(factors, Mapping):
@@ -276,9 +277,9 @@ def validate_factor_manifest(
                 f"factors[{fname!r}] invalid route={route!r}; expected {ADMITTED_ROUTES}"
             )
         direction = entry.get("direction")
-        if isinstance(direction, bool) or direction not in (-1, 1):
+        if isinstance(direction, bool) or not isinstance(direction, int) or direction not in (-1, 1):
             errors.append(
-                f"factors[{fname!r}] invalid direction={direction!r}; expected 1 or -1"
+                f"factors[{fname!r}] invalid direction={direction!r}; expected int 1 or -1"
             )
         bh = entry.get("best_horizon")
         if isinstance(bh, bool) or not isinstance(bh, int) or bh < 1:
@@ -291,6 +292,12 @@ def validate_factor_manifest(
             errors.append(
                 f"factors[{fname!r}] invalid profile={entry['profile']!r}; expected {VALID_ADMISSION_PROFILES}"
             )
+        if "eval_window_days" in entry:
+            ewd = entry["eval_window_days"]
+            if isinstance(ewd, bool) or not isinstance(ewd, int) or ewd < 1:
+                errors.append(
+                    f"factors[{fname!r}] invalid eval_window_days={ewd!r}; expected int >= 1"
+                )
         if route == "CONDITIONAL_REGIME":
             tr = entry.get("target_regimes")
             if (
@@ -315,10 +322,27 @@ def validate_factor_manifest(
                 )
         if "regime_affinity" in entry:
             ra = entry["regime_affinity"]
-            if isinstance(ra, bool) or ra not in (-1, 0, 1):
+            if isinstance(ra, bool) or not isinstance(ra, int) or ra not in (-1, 0, 1):
                 errors.append(
-                    f"factors[{fname!r}] invalid regime_affinity={ra!r}; expected -1, 0, or 1"
+                    f"factors[{fname!r}] invalid regime_affinity={ra!r}; expected int -1, 0, or 1"
                 )
+        for metric_key in (
+            "icir",
+            "tstat",
+            "raw_p",
+            "q_value",
+            "half_life_days",
+            "gate6_excess_1x",
+            "gate6_excess_2x",
+            "gate7_retention",
+            "off_regime_floor_ic",
+        ):
+            if metric_key in entry and entry[metric_key] is not None:
+                mv = entry[metric_key]
+                if isinstance(mv, bool) or not isinstance(mv, (int, float)) or not math.isfinite(float(mv)):
+                    errors.append(
+                        f"factors[{fname!r}] invalid {metric_key}={mv!r}; expected finite number or null"
+                    )
     return errors
 
 
@@ -1571,6 +1595,23 @@ def audit_factor_admission(
         mean_cov = float(eff_cov_series.mean())
     else:
         mean_cov = 0.0
+    if tradable is not None:
+        if entry_shift < len(active_dates):
+            f_tr_sub = f_al.iloc[:-entry_shift] if entry_shift > 0 else f_al
+            e_tr_sub = e_ic.iloc[:-entry_shift] if entry_shift > 0 else e_ic
+            sq_tr = signal_quality(f_tr_sub, eligible=e_tr_sub)
+            if "coverage" in sq_tr.columns and len(sq_tr) > 0:
+                eff_cov_tr = sq_tr["coverage"].where(
+                    (sq_tr["n_unique"] >= 2) | sq_tr["coverage"].isna(), 0.0
+                )
+                tr_cov = float(eff_cov_tr.mean())
+                if not math.isfinite(tr_cov):
+                    tr_cov = 0.0
+                mean_cov = min(mean_cov, tr_cov)
+            else:
+                mean_cov = 0.0
+        else:
+            mean_cov = 0.0
     g1_pass = bool(np.isfinite(mean_cov) and mean_cov >= min_coverage)
     g1 = AdmissionGateCheck(
         name="gate1_coverage",
@@ -1669,7 +1710,7 @@ def audit_factor_admission(
         else active_dates[:0]
     )
     short_daily_ic = _daily_rank_ic(f_al, fwd_short, e_ic, min_cross_section=min_cross_section)
-    raw_short_icir, s_first, s_second, _, short_pval, short_n, _ = (
+    raw_short_icir, s_first, s_second, _, short_pval, short_n, short_seg_means = (
         _phase_averaged_non_overlapping_stats_full(
             short_daily_ic,
             short_h,
@@ -2207,6 +2248,17 @@ def audit_factor_admission(
 
     short_pval_ok = True if max_pvalue is None else bool(np.isfinite(short_pval) and short_pval <= max_pvalue)
     short_n_ok = bool(short_n >= min_non_overlapping_n)
+    short_seg_ok = True
+    if max_segment_share is not None and len(short_seg_means) == 3:
+        oriented_short_segs = [m * float(effective_direction) for m in short_seg_means]
+        pos_short_segs = sum(1 for s in oriented_short_segs if s > 0.0)
+        pos_short_tot = sum(max(s, 0.0) for s in oriented_short_segs)
+        max_short_sh = (
+            max(max(s, 0.0) for s in oriented_short_segs) / pos_short_tot
+            if pos_short_tot > 1e-12
+            else 1.0
+        )
+        short_seg_ok = bool(pos_short_segs >= 2 and max_short_sh <= max_segment_share)
     overlay_base_ok = bool(
         g0_pass
         and g1_pass
@@ -2218,6 +2270,7 @@ def audit_factor_admission(
         and short_dir_consistent
         and short_pval_ok
         and short_n_ok
+        and short_seg_ok
     )
     if overlay_base_ok and g7_short_gate is not None:
         gates_list.append(g7_short_gate)
@@ -2936,10 +2989,16 @@ _FLOAT32_SAFE_MAX: float = float(np.finfo(np.float32).max) * 0.5
 
 
 def _compact_panel_frame(df: pd.DataFrame) -> pd.DataFrame:
-    """Downcast a numeric panel to float32 for streaming memory efficiency unless overflow would occur."""
+    """Downcast a numeric panel to float32 unless overflow or cross-sectional precision collapse would occur."""
     arr = df.to_numpy(dtype=np.float64, copy=False)
     finite = arr[np.isfinite(arr)]
-    if finite.size > 0 and float(np.max(np.abs(finite))) > _FLOAT32_SAFE_MAX:
+    if finite.size == 0:
+        return df.astype(np.float32, copy=False)
+    max_abs = float(np.max(np.abs(finite)))
+    if max_abs > _FLOAT32_SAFE_MAX:
+        return df.astype(np.float64, copy=False)
+    spread = float(np.max(finite) - np.min(finite))
+    if spread > 0.0 and max_abs > 1e4 * spread:
         return df.astype(np.float64, copy=False)
     return df.astype(np.float32, copy=False)
 
@@ -3161,14 +3220,26 @@ def audit_factor_stream(
     fdr_df = adjust_pvalues(raw_pvals, method=fdr_method, total_trials=m_trials)
     fdr_q_map = dict(zip(fdr_df["hypothesis_id"], fdr_df["adjusted_p"], strict=True))
 
-    # Phase 3: Intra-stream deduplication strictly among FDR-surviving factors
+    # Phase 3: Priority-ordered intra-stream deduplication strictly among FDR-surviving factors
+    # (matches audit_factor_batch descending ICIR priority so stronger factors always win dedup).
+    def _stream_priority_key(fname: str) -> tuple[int, float, str]:
+        r = raw_results[fname]
+        c_dir = directions.get(fname, global_dir) if directions else global_dir
+        sc = (
+            float(r.non_overlapping_icir * float(c_dir))
+            if c_dir is not None
+            else abs(float(r.non_overlapping_icir))
+        )
+        return descending_score_key(sc, fname)
+
+    ordered_names = sorted(names, key=_stream_priority_key)
     active_library: dict[str, pd.DataFrame] = dict(base_library)
     active_gate_library: dict[str, pd.DataFrame] = {}
     active_overlay_library: dict[str, pd.DataFrame] = {}
     final_results: dict[str, FactorAdmissionResult] = {}
     rows: list[dict[str, Any]] = []
 
-    for name in names:
+    for name in ordered_names:
         res = raw_results[name]
         was_admitted = res.admitted
         q_val = float(fdr_q_map.get(name, 1.0))
@@ -3268,7 +3339,11 @@ def export_admitted_factors_manifest(
                 f"Factor {name!r} has invalid admitted route={res.route!r}; expected {ADMITTED_ROUTES}."
             )
         raw_dir = 1 if res.effective_direction is None else res.effective_direction
-        if isinstance(raw_dir, (bool, np.bool_)) or raw_dir not in (-1, 1):
+        if (
+            isinstance(raw_dir, (bool, np.bool_))
+            or not isinstance(raw_dir, (int, np.integer))
+            or raw_dir not in (-1, 1)
+        ):
             raise ValueError(
                 f"Factor {name!r} has invalid effective_direction={raw_dir!r}; expected 1 or -1."
             )
@@ -3324,7 +3399,11 @@ def export_admitted_factors_manifest(
 
         if res.route == "CONDITIONAL_REGIME" or res.target_regimes:
             entry["target_regimes"] = list(res.target_regimes)
-            if isinstance(res.regime_affinity, (bool, np.bool_)) or res.regime_affinity not in (-1, 0, 1):
+            if (
+                isinstance(res.regime_affinity, (bool, np.bool_))
+                or not isinstance(res.regime_affinity, (int, np.integer))
+                or res.regime_affinity not in (-1, 0, 1)
+            ):
                 raise ValueError(
                     f"Factor {name!r} has invalid regime_affinity={res.regime_affinity!r}; expected -1, 0, or 1."
                 )

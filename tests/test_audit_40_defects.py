@@ -7,7 +7,6 @@ import math
 import numpy as np
 import pandas as pd
 import pytest
-from scipy import stats
 
 import factor_evaluation as fe
 from factor_evaluation._groups import assign_cross_section_groups
@@ -301,7 +300,8 @@ def test_defect_15_16_33_slices_student_t_gap_and_lag() -> None:
         )
 
     cmp_w = compare_slices(_mk_res(ic_a, dates_a), _mk_res(ic_b, dates_b), mode="welch", min_dates=5)
-    t_scipy, p_scipy = stats.ttest_ind(ic_a, ic_b, equal_var=False)
+    scipy_stats = pytest.importorskip("scipy.stats")
+    t_scipy, p_scipy = scipy_stats.ttest_ind(ic_a, ic_b, equal_var=False)
     assert math.isclose(cmp_w.t_stat, float(t_scipy), rel_tol=1e-9)
     assert math.isclose(cmp_w.p_value, float(p_scipy), rel_tol=1e-9)
 

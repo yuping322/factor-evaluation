@@ -6,9 +6,11 @@ import math
 
 import numpy as np
 import pandas as pd
-from scipy import stats as scipy_stats
+import pytest
 
 from factor_evaluation import evaluate, factor_portfolios, summarize_portfolios
+
+scipy_stats = pytest.importorskip("scipy.stats")
 
 
 def _explicit_newey_west(ic: np.ndarray, nw_lags: int) -> tuple[float, float]:
