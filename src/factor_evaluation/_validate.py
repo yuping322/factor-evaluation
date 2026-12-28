@@ -309,7 +309,7 @@ def validate_and_sort_time_series(
     else:
         validate_real_numeric_dtype(obj.dtype, name)
     if not allow_inf:
-        arr = obj.to_numpy(dtype=np.float64, copy=False)
+        arr = obj.to_numpy(dtype=np.float64, na_value=np.nan, copy=False)
         if arr.size > 0 and np.isinf(arr).any():
             raise ValueError(f"Parameter '{name}' must not contain infinite (+/-inf) values.")
     if isinstance(idx, pd.DatetimeIndex):

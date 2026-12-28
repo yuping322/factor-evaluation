@@ -366,7 +366,7 @@ def evaluate(
                 f"Non-finite group return standard deviation on {dates[bad_pos].date().isoformat()}."
             )
 
-        const_gm = gm_std < STD_TOL
+        const_gm = gm_std <= STD_TOL * np.maximum(1.0, np.abs(gm_mean.ravel()))
         for loc in np.flatnonzero(const_gm):
             mono_reasons[int(m_idx[int(loc)])] = "CONSTANT_GROUP_RETURNS"
 

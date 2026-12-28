@@ -63,8 +63,20 @@ def _cmd_verify_manifest(args: argparse.Namespace) -> int:
     def _reject_json_const(token: str) -> Any:
         raise ValueError(f"Non-standard JSON constant not allowed: {token}")
 
+    def _reject_dup_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for k, v in pairs:
+            if k in out:
+                raise ValueError(f"Duplicate JSON key not allowed: {k!r}")
+            out[k] = v
+        return out
+
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"), parse_constant=_reject_json_const)
+        raw = json.loads(
+            path.read_text(encoding="utf-8"),
+            parse_constant=_reject_json_const,
+            object_pairs_hook=_reject_dup_keys,
+        )
     except Exception as exc:
         print(f"ERROR: invalid JSON in {path}: {exc}", file=sys.stderr)
         return 2
@@ -152,6 +164,7 @@ def _cmd_audit(args: argparse.Namespace) -> int:
         export_admitted_factors_manifest(
             batch,
             args.out_manifest,
+            default_horizon=args.primary_horizon,
             factor_compute_commit=args.factor_compute_commit,
             factor_evaluation_commit=args.factor_evaluation_commit,
             eval_universe=args.eval_universe,

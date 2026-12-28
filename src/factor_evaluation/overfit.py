@@ -114,7 +114,7 @@ def _annualized_cagr_sharpe(r: np.ndarray, periods_per_year: int) -> tuple[float
         return float("nan"), float("nan")
     mu = float(fin.mean())
     sd = float(fin.std(ddof=1))
-    if sd <= 1e-12:
+    if sd <= 1e-12 * max(1.0, abs(mu)):
         if mu > 1e-12:
             sharpe = math.inf
         elif mu < -1e-12:
@@ -123,8 +123,9 @@ def _annualized_cagr_sharpe(r: np.ndarray, periods_per_year: int) -> tuple[float
             sharpe = 0.0
     else:
         sharpe = (mu / sd) * math.sqrt(float(periods_per_year))
-    total = float(np.prod(1.0 + np.clip(fin, -0.999999, None)))
-    cagr = total ** (float(periods_per_year) / float(n)) - 1.0 if total > 0.0 else -1.0
+    log_total = float(np.sum(np.log1p(np.clip(fin, -0.999999, None))))
+    log_cagr = log_total * (float(periods_per_year) / float(n))
+    cagr = math.inf if log_cagr > 709.0 else math.expm1(log_cagr)
     return cagr, sharpe
 
 
@@ -601,7 +602,7 @@ def deflated_sharpe_ratio(
 
     mu = float(np.mean(arr))
     sd = float(np.std(arr, ddof=1))
-    if sd <= 1e-12:
+    if sd <= 1e-12 * max(1.0, abs(mu)):
         if mu > 1e-12:
             obs_sh, dsr_prob, passes = math.inf, 1.0, True
         elif mu < -1e-12:
@@ -660,7 +661,7 @@ def deflated_sharpe_ratio(
 def _zero_vol_sharpe(mean: np.ndarray, sd: np.ndarray, ann: float) -> np.ndarray:
     """Compute Sharpe array distinguishing constant positive (+inf), negative (-inf), and zero (0)."""
     out = np.empty_like(mean, dtype=np.float64)
-    normal = sd > 1e-12
+    normal = sd > 1e-12 * np.maximum(1.0, np.abs(mean))
     out[normal] = mean[normal] / sd[normal] * ann
     flat = ~normal
     if np.any(flat):
@@ -693,7 +694,11 @@ def probability_of_backtest_overfitting(
     block_len = t_len // n_partitions
     usable = block_len * n_partitions
     mat = clean.iloc[:usable].to_numpy(dtype=np.float64)
-    blocks_3d = mat.reshape(n_partitions, block_len, m)
+    col_mean = mat.mean(axis=0)
+    # Shift by column mean before squaring to prevent catastrophic cancellation
+    # on constant or small-variance return series (variance is shift-invariant).
+    mat_shifted = mat - col_mean[None, :]
+    blocks_3d = mat_shifted.reshape(n_partitions, block_len, m)
     b_sum = blocks_3d.sum(axis=1)
     b_sum_sq = np.einsum("sbm,sbm->sm", blocks_3d, blocks_3d)
     total_sum = b_sum.sum(axis=0)
@@ -714,10 +719,12 @@ def probability_of_backtest_overfitting(
         oos_s1 = total_sum - is_s1
         oos_s2 = total_sum_sq - is_s2
 
-        is_mean = is_s1 / n_half
-        oos_mean = oos_s1 / n_half
-        is_var = np.maximum(is_s2 - n_half * is_mean * is_mean, 0.0) / dof_half
-        oos_var = np.maximum(oos_s2 - n_half * oos_mean * oos_mean, 0.0) / dof_half
+        is_mean_shifted = is_s1 / n_half
+        oos_mean_shifted = oos_s1 / n_half
+        is_mean = col_mean + is_mean_shifted
+        oos_mean = col_mean + oos_mean_shifted
+        is_var = np.maximum(is_s2 - n_half * is_mean_shifted * is_mean_shifted, 0.0) / dof_half
+        oos_var = np.maximum(oos_s2 - n_half * oos_mean_shifted * oos_mean_shifted, 0.0) / dof_half
         is_sd = np.sqrt(is_var)
         oos_sd = np.sqrt(oos_var)
 

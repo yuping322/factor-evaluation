@@ -11,6 +11,8 @@ deterministically blocked while genuine alpha still passes cleanly.
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -1950,3 +1952,332 @@ def test_r21_statistical_boundaries_no_warning_and_never_pass() -> None:
     ):
         res = audit_factor_admission(name, f_df, close, eligible=elig, min_cross_section=10)
         assert res.admitted is False and res.route == "REJECT"
+
+
+def test_r22_01_gate4_blocks_untradable_dilution_clone_attack() -> None:
+    """22A: A clone matching an existing factor on tradable stocks while flipping sign on
+    untradable stocks must be blocked by Gate 4 (both existing_library and intra-batch/stream)."""
+    t_len, n_assets = 600, 60
+    dates = pd.bdate_range("2020-01-01", periods=t_len)
+    assets = [f"S{i:02d}" for i in range(n_assets)]
+    rng = np.random.default_rng(2201)
+    signal = rng.normal(0.0, 1.0, (t_len, n_assets))
+    for t in range(1, t_len):
+        signal[t] = 0.85 * signal[t - 1] + 0.15 * signal[t]
+    daily_r = np.zeros((t_len, n_assets))
+    for t in range(2, t_len):
+        daily_r[t] = 0.002 * signal[t - 2] + rng.normal(0.0, 0.015, n_assets)
+    close = pd.DataFrame(100.0 * np.cumprod(1.0 + daily_r, axis=0), index=dates, columns=assets)
+    elig = pd.DataFrame(True, index=dates, columns=assets)
+    trad_arr = rng.random((t_len, n_assets)) > 0.30
+    tradable = pd.DataFrame(trad_arr, index=dates, columns=assets)
+    base_f = pd.DataFrame(signal, index=dates, columns=assets)
+    trad_entry = np.zeros_like(trad_arr)
+    trad_entry[:-1] = trad_arr[1:]
+    clone_f = pd.DataFrame(np.where(trad_entry, signal, -signal), index=dates, columns=assets)
+
+    res_base = audit_factor_admission("base", base_f, close, eligible=elig, tradable=tradable)
+    assert res_base.admitted is True
+
+    # 1. Against existing_library
+    res_clone = audit_factor_admission(
+        "clone", clone_f, close, eligible=elig, tradable=tradable, existing_library={"base": base_f}
+    )
+    assert res_clone.admitted is False and res_clone.route == "REJECT"
+    assert res_clone.max_library_corr >= 0.99
+
+    # 2. Intra-batch and intra-stream dedup
+    b_res = audit_factor_batch(
+        {"base": base_f, "clone": clone_f},
+        close,
+        eligible=elig,
+        tradable=tradable,
+        fdr_method="BY",
+        fdr_alpha=0.05,
+    )
+    s_res = audit_factor_stream(
+        ["base", "clone"],
+        lambda n: {"base": base_f, "clone": clone_f}[n],
+        close,
+        eligible=elig,
+        tradable=tradable,
+        fdr_method="BY",
+        fdr_alpha=0.05,
+    )
+    assert len(b_res.rejected) == 1
+    assert len(s_res.rejected) == 1
+    assert b_res.rejected == s_res.rejected
+
+
+def test_r22_02_compact_panel_frame_preserves_mixed_scale_row_precision() -> None:
+    """22B: _compact_panel_frame must check row-wise cross-sectional dynamic range so an early
+    low-offset row cannot mask a later high-offset row and trigger float32 collapse."""
+    from factor_evaluation.admission import _compact_panel_frame
+
+    dates = pd.bdate_range("2020-01-01", periods=20)
+    assets = [f"A{i:02d}" for i in range(30)]
+    arr = np.zeros((20, 30), dtype=np.float64)
+    arr[0, :] = np.linspace(0.0, 1.0, 30)
+    for t in range(1, 20):
+        arr[t, :] = 1e7 + np.linspace(0.0, 0.05, 30)
+    df_mixed = pd.DataFrame(arr, index=dates, columns=assets)
+    comp = _compact_panel_frame(df_mixed)
+    assert comp.dtypes.iloc[0] == np.float64
+    assert len(np.unique(comp.iloc[1])) == 30
+
+
+def test_r22_03_batch_and_stream_disjoint_candidate_parity() -> None:
+    """22C: audit_factor_batch and audit_factor_stream must handle disjoint candidates
+    identically (REJECT with gate1_coverage) regardless of isolate_candidate_errors."""
+    dates = pd.bdate_range("2020-01-01", periods=40)
+    dates_disjoint = pd.bdate_range("2025-01-01", periods=40)
+    assets = [f"A{i:02d}" for i in range(20)]
+    close = pd.DataFrame(100.0, index=dates, columns=assets)
+    elig = pd.DataFrame(True, index=dates, columns=assets)
+    f_dis = pd.DataFrame(1.0, index=dates_disjoint, columns=assets)
+
+    b_res = audit_factor_batch({"dis": f_dis}, close, eligible=elig, isolate_candidate_errors=False)
+    s_res = audit_factor_stream(
+        ["dis"], lambda _: f_dis, close, eligible=elig, isolate_candidate_errors=False
+    )
+    assert b_res.results["dis"].route == "REJECT"
+    assert s_res.results["dis"].route == "REJECT"
+    assert b_res.results["dis"].gates[0].name == "gate1_coverage"
+    assert s_res.results["dis"].gates[0].name == "gate1_coverage"
+
+
+def test_r22_04_validate_factor_manifest_conditional_fields() -> None:
+    """22D: validate_factor_manifest must fail closed on invalid conditional_icir_by_regime
+    and conditional_audit_meta payloads."""
+    from factor_evaluation.admission import compute_manifest_sha256, validate_factor_manifest
+
+    bad_cir = {
+        "schema_version": "factor_manifest/1.1",
+        "factors": {
+            "f1": {
+                "route": "CONDITIONAL_REGIME",
+                "gate6_pass": True,
+                "direction": 1,
+                "best_horizon": 20,
+                "target_regimes": ["bull"],
+                "conditional_icir_by_regime": {"bull": "bad", "bear": True, " ": 0.5},
+                "conditional_audit_meta": "not_an_object",
+            }
+        },
+    }
+    bad_cir["manifest_sha256"] = compute_manifest_sha256(bad_cir)
+    errs = validate_factor_manifest(bad_cir)
+    assert any("conditional_icir_by_regime" in e for e in errs)
+    assert any("conditional_audit_meta" in e for e in errs)
+
+    bad_cir_type = {
+        "schema_version": "factor_manifest/1.1",
+        "factors": {
+            "f1": {
+                "route": "CONDITIONAL_REGIME",
+                "gate6_pass": True,
+                "direction": 1,
+                "best_horizon": 20,
+                "target_regimes": ["bull"],
+                "conditional_icir_by_regime": "not_a_dict",
+            }
+        },
+    }
+    bad_cir_type["manifest_sha256"] = compute_manifest_sha256(bad_cir_type)
+    assert any("conditional_icir_by_regime" in e for e in validate_factor_manifest(bad_cir_type))
+
+
+def test_r22_05_checkpoint_deserialization_fail_closed(tmp_path: Path) -> None:
+    """22E: Corrupted/forged checkpoint JSONL records with contradictory admitted/route or
+    invalid effective_direction must fail closed instead of silently coercing."""
+    dates = pd.bdate_range("2020-01-01", periods=30)
+    assets = [f"A{i:02d}" for i in range(15)]
+    close = pd.DataFrame(100.0, index=dates, columns=assets)
+    elig = pd.DataFrame(True, index=dates, columns=assets)
+    fac = pd.DataFrame(np.arange(450, dtype=float).reshape(30, 15), index=dates, columns=assets)
+
+    for bad_rec in (
+        {"factor_name": "f1", "admitted": True, "route": "REJECT", "effective_direction": 1, "gates": []},
+        {"factor_name": "f1", "admitted": True, "route": "MAIN_POOL", "effective_direction": 0, "gates": []},
+        {"factor_name": "f1", "admitted": True, "route": "BOGUS", "effective_direction": 1, "gates": []},
+    ):
+        ckpt = tmp_path / "bad_ckpt.jsonl"
+        ckpt.write_text(json.dumps(bad_rec) + "\n", encoding="utf-8")
+        with pytest.raises(ValueError):
+            audit_factor_stream(["f1"], lambda _: fac, close, eligible=elig, checkpoint_path=ckpt)
+
+
+def test_r22_06_scale_relative_near_constant_attribution_and_nullable_validation() -> None:
+    """22F: pure_factor_returns must not amplify float64 rounding noise on huge-offset
+    near-constant factors, and validate_and_sort_time_series must handle nullable Int64/Float64."""
+    from factor_evaluation._validate import validate_and_sort_time_series
+    from factor_evaluation.attribution import pure_factor_returns
+
+    rng = np.random.default_rng(2206)
+    dates = pd.bdate_range("2020-01-01", periods=50)
+    assets = [f"A{i:02d}" for i in range(40)]
+    ret = pd.DataFrame(rng.normal(0.0, 0.02, (50, 40)), index=dates, columns=assets)
+    near_const = pd.DataFrame(1e12 + 1e-3 * ret.to_numpy(), index=dates, columns=assets)
+    res = pure_factor_returns(near_const, ret)
+    assert res.n_dates == 0
+    assert res.pure_sharpe == 0.0
+
+    s_null = pd.Series([1, pd.NA, 3], index=dates[:3], dtype="Int64")
+    out = validate_and_sort_time_series(s_null, "s_null", expected_type="series")
+    assert len(out) == 3
+
+
+def test_r23_01_near_constant_spearman_corr_matrix_returns_nan() -> None:
+    """23A: factor_correlation_matrix(method='spearman') must check is_constant_1d before
+    ranking so near-constant float64 dust (1e12 + 1e-4*i) returns NaN, matching spearman_1d
+    and method='pearson' instead of amplifying ULP noise into corr=1.0."""
+    from factor_evaluation import factor_correlation_matrix, spearman_1d
+
+    dates = pd.date_range("2024-01-01", periods=20, freq="B")
+    assets = [f"S{i:02d}" for i in range(20)]
+    row = 1e12 + 1e-4 * np.arange(20, dtype=np.float64)
+    assert np.isnan(spearman_1d(row, row))
+
+    df1 = pd.DataFrame(np.tile(row, (20, 1)), index=dates, columns=assets)
+    df2 = pd.DataFrame(np.tile(row, (20, 1)), index=dates, columns=assets)
+    # Test both identical-mask fast path and mismatched-mask pairwise path
+    df2_miss = df2.copy()
+    df2_miss.iloc[0, 0] = np.nan
+
+    res_fast = factor_correlation_matrix({"a": df1, "b": df2}, method="spearman")
+    assert np.isnan(res_fast.correlation_matrix.loc["a", "b"])
+    assert res_fast.redundant_pairs == ()
+
+    res_pair = factor_correlation_matrix({"a": df1, "b": df2_miss}, method="spearman")
+    assert np.isnan(res_pair.correlation_matrix.loc["a", "b"])
+    assert res_pair.redundant_pairs == ()
+
+
+def test_r23_02_pbo_constant_returns_no_catastrophic_cancellation() -> None:
+    """23B: probability_of_backtest_overfitting must shift returns before computing
+    block variance so exact constant columns ([0.001, 0.002, 0.003, 0.004]) do not
+    suffer catastrophic cancellation (sd=5.3e-11) that flips PBO from 1.0 to 0.0."""
+    from factor_evaluation import probability_of_backtest_overfitting
+
+    dates = pd.date_range("2024-01-01", periods=40, freq="B")
+    df = pd.DataFrame(
+        np.tile([0.001, 0.002, 0.003, 0.004], (40, 1)),
+        index=dates,
+        columns=["C0", "C1", "C2", "C3"],
+    )
+    res = probability_of_backtest_overfitting(df, n_partitions=4)
+    assert res.pbo == pytest.approx(1.0)
+    assert not res.passes_red_line
+
+
+def test_r23_03_near_constant_rank_gaussian_and_monotonicity() -> None:
+    """23C: _rank_gaussian_1d and _spearman_monotonicity must guard with is_constant_1d
+    so near-constant float64 dust is never amplified into normal scores or +1.0 monotonicity."""
+    from factor_evaluation.admission import _rank_gaussian_1d, _spearman_monotonicity
+
+    near_const_big = 1e12 + 1e-4 * np.arange(20, dtype=np.float64)
+    rg = _rank_gaussian_1d(near_const_big)
+    assert np.all(rg == 0.0)
+
+    flat_q = np.array([0.05 + 1e-17 * i for i in range(5)], dtype=np.float64)
+    assert _spearman_monotonicity(flat_q) == 0.0
+
+
+def test_r23_04_duplicate_json_keys_rejected_in_manifest_cli_and_checkpoint(
+    tmp_path: Path,
+) -> None:
+    """23D: Duplicate JSON keys in manifest files (verify-manifest CLI) or JSONL checkpoints
+    must fail closed instead of silently overwriting earlier keys."""
+    from factor_evaluation import compute_manifest_sha256
+    from factor_evaluation.cli import main as cli_main
+
+    base_manifest = {
+        "schema_version": "factor_manifest/1.0",
+        "factor_compute_commit": "abc",
+        "factor_evaluation_commit": "def",
+        "generated_at": "2026-12-27T00:00:00Z",
+        "factors": {
+            "f1": {
+                "route": "MAIN_POOL",
+                "direction": 1,
+                "best_horizon": 20,
+                "gate6_pass": True,
+            }
+        },
+    }
+    sha = compute_manifest_sha256(base_manifest)
+    # Craft raw JSON with duplicate 'route' key ("REJECT" shadowed by "MAIN_POOL")
+    smuggled_json = (
+        '{"schema_version":"factor_manifest/1.0",'
+        '"factor_compute_commit":"abc","factor_evaluation_commit":"def",'
+        '"generated_at":"2026-12-27T00:00:00Z",'
+        '"factors":{"f1":{"route":"REJECT","route":"MAIN_POOL",'
+        '"direction":1,"best_horizon":20,"gate6_pass":true}},'
+        f'"manifest_sha256":"{sha}"}}'
+    )
+    mpath = tmp_path / "smuggled_manifest.json"
+    mpath.write_text(smuggled_json, encoding="utf-8")
+    assert cli_main(["verify-manifest", str(mpath)]) == 2
+
+    # Duplicate key in JSONL checkpoint must also fail closed
+    dates = pd.date_range("2024-01-01", periods=60, freq="B")
+    assets = [f"S{i:02d}" for i in range(20)]
+    rng = np.random.default_rng(99)
+    close = pd.DataFrame(100.0 * np.exp(np.cumsum(rng.normal(0, 0.01, (60, 20)), axis=0)), index=dates, columns=assets)
+    elig = pd.DataFrame(True, index=dates, columns=assets)
+    fac = pd.DataFrame(rng.normal(0, 1, (60, 20)), index=dates, columns=assets)
+    ckpt = tmp_path / "dup_ckpt.jsonl"
+    ckpt.write_text(
+        '{"factor_name":"f1","admitted":false,"admitted":true,"route":"MAIN_POOL","effective_direction":1}\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="Duplicate JSON key"):
+        audit_factor_stream(["f1"], lambda _: fac, close, eligible=elig, checkpoint_path=ckpt)
+
+
+def test_r24_01_scale_invariant_constant_guards_across_overfit_attribution_and_fwl() -> None:
+    """24A: Large-offset near-constant series (1e12 + 1e-4*i, std/|mean| < 1e-15) must be
+    treated as constant across deflated_sharpe_ratio, _annualized_cagr_sharpe, _zero_vol_sharpe,
+    attribution._const_safe_sharpe_and_t, and Gate 7 FWL non-rank neutralization."""
+    from factor_evaluation import deflated_sharpe_ratio
+    from factor_evaluation.admission import _neutralize_for_gate7
+    from factor_evaluation.attribution import _const_safe_sharpe_and_t
+    from factor_evaluation.overfit import _annualized_cagr_sharpe, _zero_vol_sharpe
+
+    dates = pd.date_range("2024-01-01", periods=80, freq="B")
+    near_const_1d = 1e12 + 1e-4 * np.arange(80, dtype=np.float64)
+
+    dsr = deflated_sharpe_ratio(pd.Series(near_const_1d, index=dates), num_trials=10)
+    assert np.isinf(dsr.observed_sharpe) and dsr.observed_sharpe > 0
+    assert dsr.skewness == 0.0 and dsr.kurtosis == 3.0
+
+    _, sh = _annualized_cagr_sharpe(near_const_1d, 252)
+    assert np.isinf(sh) and sh > 0
+
+    zvs = _zero_vol_sharpe(
+        np.array([float(near_const_1d.mean())]),
+        np.array([float(near_const_1d.std(ddof=1))]),
+        float(np.sqrt(252.0)),
+    )
+    assert np.isinf(zvs[0]) and zvs[0] > 0
+
+    t_val, sh_att, _ = _const_safe_sharpe_and_t(near_const_1d, 252)
+    assert np.isinf(t_val) and np.isinf(sh_att)
+
+    # Gate 7 FWL non-rank path must reject near-constant factor panel (all-NaN residual)
+    assets = [f"S{i:02d}" for i in range(25)]
+    fac_nc = pd.DataFrame(
+        np.tile(1e12 + 1e-4 * np.arange(25, dtype=np.float64), (30, 1)),
+        index=dates[:30],
+        columns=assets,
+    )
+    elig = pd.DataFrame(True, index=dates[:30], columns=assets)
+    style = pd.DataFrame(
+        np.random.default_rng(0).normal(0, 1, (30, 25)),
+        index=dates[:30],
+        columns=assets,
+    )
+    resid = _neutralize_for_gate7(
+        fac_nc, elig, style_controls={"size": style}, robust_rank=False
+    )
+    assert resid.isna().all().all()

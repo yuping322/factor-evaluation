@@ -161,6 +161,9 @@ def factor_correlation_matrix(
             valid_row = np.zeros(k, dtype=bool)
             for i in range(k):
                 xi = cube[t, i, first_mask]
+                if is_constant_1d(xi):
+                    z_mat[i] = 0.0
+                    continue
                 if method == "spearman":
                     xi = _rank_row(xi)
                 zi = _standardize_row(xi)
@@ -186,12 +189,13 @@ def factor_correlation_matrix(
         if k == 1:
             if int(np.sum(fin_mat[0])) >= min_cross_section:
                 xi = cube[t, 0, fin_mat[0]]
-                if method == "spearman":
-                    xi = _rank_row(xi)
-                if float(np.linalg.norm(_standardize_row(xi))) > 1e-12:
-                    corr_sum[0, 0] += 1.0
-                    corr_cnt[0, 0] += 1
-                    date_used = True
+                if not is_constant_1d(xi):
+                    if method == "spearman":
+                        xi = _rank_row(xi)
+                    if float(np.linalg.norm(_standardize_row(xi))) > 1e-12:
+                        corr_sum[0, 0] += 1.0
+                        corr_cnt[0, 0] += 1
+                        date_used = True
         for i in range(k):
             if k > 1:
                 corr_sum[i, i] += 1.0
@@ -204,6 +208,8 @@ def factor_correlation_matrix(
                     continue
                 xi = xi_all[mask]
                 xj = cube[t, j, mask]
+                if is_constant_1d(xi) or is_constant_1d(xj):
+                    continue
                 if method == "spearman":
                     xi = _rank_row(xi)
                     xj = _rank_row(xj)

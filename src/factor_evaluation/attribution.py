@@ -11,6 +11,7 @@ from dataclasses import dataclass
 import numpy as np
 import pandas as pd
 
+from factor_evaluation._groups import STD_TOL, is_constant_1d
 from factor_evaluation._validate import (
     validate_and_reindex_eligible,
     validate_and_sort_time_series,
@@ -41,7 +42,7 @@ class PureFactorReturnResult:
 def _zscore_1d(x: np.ndarray) -> np.ndarray:
     xc = x - float(np.mean(x))
     sd = float(np.std(xc, ddof=0))
-    if sd <= 1e-12:
+    if is_constant_1d(x) or sd <= STD_TOL:
         return np.zeros_like(xc)
     return xc / sd
 
@@ -53,7 +54,7 @@ def _const_safe_sharpe_and_t(vals: np.ndarray, periods_per_year: int) -> tuple[f
     mu = float(np.mean(vals))
     sd = float(np.std(vals, ddof=1))
     ann = mu * periods_per_year
-    if sd <= 1e-12:
+    if is_constant_1d(vals) or sd <= 1e-12 * max(1.0, abs(mu)):
         if mu > 1e-12:
             return math.inf, math.inf, ann
         if mu < -1e-12:
