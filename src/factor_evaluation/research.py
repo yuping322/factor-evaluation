@@ -338,9 +338,10 @@ def neutralization_audit(
 
     abs_b = [abs(v) for v in before.values() if math.isfinite(v)]
     abs_a = [abs(v) for v in after.values() if math.isfinite(v)]
+    all_after_finite = len(after) == len(exposures) and len(abs_a) == len(exposures)
     max_b = max(abs_b) if abs_b else math.nan
     max_a = max(abs_a) if abs_a else math.nan
-    passes = bool(math.isfinite(max_a) and max_a <= v_max)
+    passes = bool(all_after_finite and math.isfinite(max_a) and max_a <= v_max)
     return NeutralizationAuditResult(
         exposure_corrs_before=before,
         exposure_corrs_after=after,

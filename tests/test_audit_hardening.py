@@ -618,6 +618,7 @@ def test_stream_checkpoint_resume_error_priority_and_bool_no_overlap_parity(tmp_
         min_cross_section=5,
         isolate_candidate_errors=True,
     )
+    vers = {k: f"immutable_v1_{k}" for k in cands}
     first_stream = audit_factor_stream(
         list(cands.keys()),
         lambda k: cands[k],
@@ -629,6 +630,7 @@ def test_stream_checkpoint_resume_error_priority_and_bool_no_overlap_parity(tmp_
         min_cross_section=5,
         isolate_candidate_errors=True,
         checkpoint_path=ckpt,
+        factor_versions=vers,
     )
     resumed_stream = audit_factor_stream(
         list(cands.keys()),
@@ -641,6 +643,7 @@ def test_stream_checkpoint_resume_error_priority_and_bool_no_overlap_parity(tmp_
         min_cross_section=5,
         isolate_candidate_errors=True,
         checkpoint_path=ckpt,
+        factor_versions=vers,
     )
 
     assert batch_res.results["a_bool_no_ov"].gates[0].name == "gate0_data_hygiene"

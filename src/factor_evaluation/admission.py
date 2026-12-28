@@ -6,6 +6,7 @@ Pure NumPy/Pandas implementation with zero SciPy dependencies and 100% determini
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import math
 import os
@@ -20,6 +21,15 @@ from typing import Any, Literal
 import numpy as np
 import pandas as pd
 
+from factor_evaluation._checkpoint import (
+    ADMISSION_CONTRACT_VERSION,
+    CHECKPOINT_SCHEMA_VERSION,
+    compute_eval_context_sha256,
+    compute_factor_checkpoint_fingerprint,
+    hash_frame_canonical,
+    hash_version_token,
+    is_valid_sha256_hex,
+)
 from factor_evaluation._groups import average_rank_times_two, is_constant_1d
 from factor_evaluation._math import norm_ppf, student_t_two_sided_pvalue
 from factor_evaluation._validate import (
@@ -1970,6 +1980,15 @@ def audit_factor_admission(
         if tradable is not None
         else None
     )
+    mtm_full = (
+        precomputed_asset_returns
+        if precomputed_asset_returns is not None
+        else (
+            _build_mtm_returns(px_for_ret, carry_post_delist_nan=True)
+            if require_long_only
+            else None
+        )
+    )
     if require_long_only:
         reb_step = primary_horizon if rebalance_every is None else rebalance_every
         top_cagr, top_active, bot_active, ls_spread, mono, group_cagrs = _evaluate_long_only_gate(
@@ -1986,7 +2005,7 @@ def audit_factor_admission(
             benchmark_returns=benchmark_returns,
             tradable=trad_al,
             n_tranches=n_tranches,
-            precomputed_asset_returns=precomputed_asset_returns,
+            precomputed_asset_returns=mtm_full,
         )
         stress_ok = True
         stress_gate_only_ok = True
@@ -2013,7 +2032,7 @@ def audit_factor_admission(
                 benchmark_returns=benchmark_returns,
                 tradable=trad_al,
                 n_tranches=n_tranches,
-                precomputed_asset_returns=precomputed_asset_returns,
+                precomputed_asset_returns=mtm_full,
             )
             stress_ok = bool(
                 np.isfinite(stress_top_active) and stress_top_active >= min_stress_top_active_excess
@@ -2099,7 +2118,7 @@ def audit_factor_admission(
                     benchmark_returns=benchmark_returns,
                     tradable=trad_al,
                     n_tranches=n_tranches,
-                    precomputed_asset_returns=precomputed_asset_returns,
+                    precomputed_asset_returns=mtm_full,
                 )
                 liq_floor = min_liquid_top_active_excess
                 if np.isfinite(top_active) and top_active > 0.02 and min_liquid_active_retention > 0.0:
@@ -2313,10 +2332,11 @@ def audit_factor_admission(
                 else 1.0
             )
             seg_ok = bool(pos_segs >= 2 and max_share <= max_regime_segment_share)
+        signed_no_tstat = float(no_tstat * float(effective_direction))
         regime_scoped_ok = bool(
             no_n >= min_regime_nonoverlap
             and signed_no_icir >= min_icir_eff
-            and abs(no_tstat) >= min_regime_tstat
+            and signed_no_tstat >= min_regime_tstat
             and np.isfinite(no_pval)
             and no_pval <= max_regime_pvalue
             and seg_ok
@@ -2401,7 +2421,7 @@ def audit_factor_admission(
             benchmark_returns=benchmark_returns,
             tradable=trad_al,
             n_tranches=n_tranches,
-            precomputed_asset_returns=precomputed_asset_returns,
+            precomputed_asset_returns=mtm_full,
         )
         ovl_stress_ok = True
         ovl_stress_detail = ""
@@ -2420,7 +2440,7 @@ def audit_factor_admission(
                 benchmark_returns=benchmark_returns,
                 tradable=trad_al,
                 n_tranches=n_tranches,
-                precomputed_asset_returns=precomputed_asset_returns,
+                precomputed_asset_returns=mtm_full,
             )
             ovl_stress_ok = bool(
                 np.isfinite(ovl_stress_active)
@@ -2453,7 +2473,7 @@ def audit_factor_admission(
                     benchmark_returns=benchmark_returns,
                     tradable=trad_al,
                     n_tranches=n_tranches,
-                    precomputed_asset_returns=precomputed_asset_returns,
+                    precomputed_asset_returns=mtm_full,
                 )
                 ovl_liq_floor = min_liquid_top_active_excess
                 if (
@@ -2798,6 +2818,8 @@ def audit_factor_batch(
             validate_wide_frame_axes(lib_df, f"existing_library[{lib_name!r}]")
             validate_numeric_frame(lib_df, f"existing_library[{lib_name!r}]")
     if not candidates:
+        if total_trials is not None:
+            validate_int(total_trials, "total_trials", min_value=1)
         return BatchAdmissionResult(
             results={},
             summary=pd.DataFrame(columns=_BATCH_SUMMARY_COLS),
@@ -2808,6 +2830,8 @@ def audit_factor_batch(
             regime_scoped=(),
             conditional_regime=(),
         )
+    if total_trials is not None:
+        total_trials = validate_int(total_trials, "total_trials", min_value=len(candidates))
     if not isolate_candidate_errors:
         for cand_name, cand_df in candidates.items():
             validate_wide_frame_axes(cand_df, f"candidates[{cand_name!r}]")
@@ -2903,37 +2927,112 @@ def audit_factor_batch(
             res = _error_reject_result(name, exc, cand_dir, profile=profile)
 
         raw_results[name] = res
-        eff_p = (
-            res.short_horizon_pvalue
-            if res.route == "ENTRY_OVERLAY" and math.isfinite(res.short_horizon_pvalue)
-            else res.non_overlapping_pvalue
-        )
-        actual_pvals[name] = eff_p if math.isfinite(eff_p) else 1.0
+        actual_pvals[name] = _effective_admission_pvalue(res)
 
-    # Phase 2: Global batch-level FDR BEFORE intra-batch greedy deduplication
-    fdr_df = adjust_pvalues(actual_pvals, method=fdr_method, total_trials=total_trials)
+    return _apply_batch_fdr_and_dedup(
+        ordered_candidate_names=list(candidates.keys()),
+        raw_results=raw_results,
+        raw_pvals=actual_pvals,
+        candidate_panels=candidates,
+        base_library=base_library,
+        eligible=eligible,
+        directions=directions,
+        global_dir=global_dir,
+        profile=profile,
+        fdr_method=fdr_method,
+        fdr_alpha=fdr_alpha,
+        total_trials=total_trials,
+        min_cross_section=min_cross_section,
+        max_library_corr=max_library_corr,
+        max_library_r2=max_library_r2_val,
+        use_abs_daily_corr=use_abs_daily_corr,
+        min_overlap_dates=min_overlap_dates,
+        tradable_eligible=tradable_elig_mask,
+        deprioritized_names=no_overlap_names | errored_names,
+    )
+
+
+def _effective_admission_pvalue(res: FactorAdmissionResult) -> float:
+    """Single source of truth for the raw p-value fed into global batch/stream FDR."""
+    eff_p = (
+        res.short_horizon_pvalue
+        if res.route == "ENTRY_OVERLAY" and math.isfinite(res.short_horizon_pvalue)
+        else res.non_overlapping_pvalue
+    )
+    return float(eff_p) if math.isfinite(eff_p) else 1.0
+
+
+def _candidate_priority_key(
+    fname: str,
+    res: FactorAdmissionResult,
+    *,
+    cand_dir: Literal[1, -1] | None,
+    deprioritized: bool,
+) -> tuple[int, float, str]:
+    """Deterministic descending-ICIR priority key shared by batch and stream dedup."""
+    if deprioritized or (
+        len(res.gates) == 1
+        and (
+            res.gates[0].name == "gate0_data_hygiene"
+            or res.gates[0].detail == "no overlapping dates or assets with close/eligible"
+        )
+    ):
+        return descending_score_key(float("-inf"), fname)
+    sc = (
+        float(res.non_overlapping_icir * float(cand_dir))
+        if cand_dir is not None
+        else abs(float(res.non_overlapping_icir))
+    )
+    return descending_score_key(sc, fname)
+
+
+def _apply_batch_fdr_and_dedup(
+    *,
+    ordered_candidate_names: list[str],
+    raw_results: Mapping[str, FactorAdmissionResult],
+    raw_pvals: Mapping[str, float | None],
+    candidate_panels: Mapping[str, pd.DataFrame],
+    base_library: Mapping[str, pd.DataFrame],
+    eligible: pd.DataFrame,
+    directions: Mapping[str, Literal[1, -1]] | None,
+    global_dir: Literal[1, -1] | None,
+    profile: AdmissionProfile,
+    fdr_method: Literal["BH", "BY"],
+    fdr_alpha: float | None,
+    total_trials: int | None,
+    min_cross_section: int,
+    max_library_corr: float,
+    max_library_r2: float | None,
+    use_abs_daily_corr: bool,
+    min_overlap_dates: int,
+    tradable_eligible: pd.DataFrame | None,
+    deprioritized_names: set[str],
+) -> BatchAdmissionResult:
+    """Shared Phase 2 (global FDR) and Phase 3 (priority-ordered intra-batch dedup)."""
+    m_trials = (
+        max(len(ordered_candidate_names), int(total_trials))
+        if total_trials is not None
+        else len(ordered_candidate_names)
+    )
+    fdr_df = adjust_pvalues(dict(raw_pvals), method=fdr_method, total_trials=m_trials)
     fdr_q_map = dict(zip(fdr_df["hypothesis_id"], fdr_df["adjusted_p"], strict=True))
 
-    # Phase 3: Priority-ordered intra-batch deduplication strictly among FDR survivors
-    # (uses identical priority key as audit_factor_stream for strict batch/stream parity).
-    def _batch_priority_key(fname: str) -> tuple[int, float, str]:
-        if fname in no_overlap_names or fname in errored_names:
-            return descending_score_key(float("-inf"), fname)
-        r = raw_results[fname]
+    def _prio_key(fname: str) -> tuple[int, float, str]:
         c_dir = directions.get(fname, global_dir) if directions else global_dir
-        sc = (
-            float(r.non_overlapping_icir * float(c_dir))
-            if c_dir is not None
-            else abs(float(r.non_overlapping_icir))
+        return _candidate_priority_key(
+            fname,
+            raw_results[fname],
+            cand_dir=c_dir,
+            deprioritized=(fname in deprioritized_names),
         )
-        return descending_score_key(sc, fname)
 
-    ordered_names = sorted(candidates.keys(), key=_batch_priority_key)
+    ordered_names = sorted(ordered_candidate_names, key=_prio_key)
     active_library: dict[str, pd.DataFrame] = dict(base_library)
     active_gate_library: dict[str, pd.DataFrame] = {}
     active_overlay_library: dict[str, pd.DataFrame] = {}
-    results: dict[str, FactorAdmissionResult] = {}
+    final_results: dict[str, FactorAdmissionResult] = {}
     rows: list[dict[str, Any]] = []
+
     for name in ordered_names:
         res = raw_results[name]
         q_val = float(fdr_q_map.get(name, 1.0))
@@ -2943,7 +3042,7 @@ def audit_factor_batch(
                 passed=False,
                 metric_value=q_val,
                 threshold=fdr_alpha,
-                detail=f"{fdr_method}_q={q_val:.4f} (max {fdr_alpha:.3f})",
+                detail=f"{fdr_method}_q={q_val:.4f} (max {fdr_alpha:.3f}, M={m_trials})",
             )
             res = replace(
                 res,
@@ -2951,10 +3050,7 @@ def audit_factor_batch(
                 route="REJECT",
                 gates=res.gates + (fdr_gate,),
             )
-        if res.admitted:
-            # Check against intra-batch admitted peers (MAIN/REGIME/COND against active_library,
-            # GATE_ONLY against active_library + active_gate_library, ENTRY_OVERLAY against
-            # active_library + active_overlay_library).
+        if res.admitted and name in candidate_panels:
             if res.route in ("MAIN_POOL", "REGIME_SCOPED", "CONDITIONAL_REGIME"):
                 intra_lib = {k: v for k, v in active_library.items() if k != name}
             elif res.route == "GATE_ONLY":
@@ -2967,29 +3063,30 @@ def audit_factor_batch(
                 intra_lib = {}
             if intra_lib:
                 res = _check_peer_library_dedup(
-                    candidates[name],
+                    candidate_panels[name],
                     res,
                     intra_lib,
                     eligible,
                     min_cross_section=min_cross_section,
                     max_library_corr=max_library_corr,
-                    max_library_r2=max_library_r2_val,
+                    max_library_r2=max_library_r2,
                     use_abs_daily_corr=use_abs_daily_corr,
                     min_overlap_dates=min_overlap_dates,
-                    tradable_eligible=tradable_elig_mask,
+                    tradable_eligible=tradable_eligible,
                 )
-        if res.admitted:
+        if res.admitted and name in candidate_panels:
+            f_panel = candidate_panels[name]
             if res.route in ("MAIN_POOL", "REGIME_SCOPED", "CONDITIONAL_REGIME"):
-                active_library[name] = candidates[name]
+                active_library[name] = f_panel
             elif res.route == "GATE_ONLY":
-                active_gate_library[name] = candidates[name]
+                active_gate_library[name] = f_panel
             elif res.route == "ENTRY_OVERLAY":
-                active_overlay_library[name] = candidates[name]
-        results[name] = res
+                active_overlay_library[name] = f_panel
+
+        final_results[name] = res
         rows.append(_summary_row(res, q_val))
 
-    return _build_batch_admission_result(results, rows)
-
+    return _build_batch_admission_result(final_results, rows)
 
 
 def _build_batch_admission_result(
@@ -3029,6 +3126,11 @@ def _parse_checkpoint_profile(raw: Any) -> AdmissionProfile:
 def _deserialize_admission_result(obj: Mapping[str, Any]) -> FactorAdmissionResult:
     if not isinstance(obj, Mapping):
         raise ValueError(f"Checkpoint entry must be a JSON object, got {type(obj).__name__}.")
+    if "checkpoint_version" in obj:
+        inner = obj.get("result")
+        if not isinstance(inner, Mapping):
+            raise ValueError("Versioned checkpoint entry must contain a JSON object 'result'.")
+        obj = inner
     fname = validate_non_empty_str(obj.get("factor_name"), "checkpoint.factor_name")
     admitted_raw = obj.get("admitted")
     if not isinstance(admitted_raw, bool):
@@ -3046,6 +3148,7 @@ def _deserialize_admission_result(obj: Mapping[str, Any]) -> FactorAdmissionResu
     raw_gates = obj.get("gates", [])
     if not isinstance(raw_gates, list):
         raise ValueError(f"Checkpoint entry for {fname!r} has non-list 'gates'.")
+
     def _strict_float(val: Any, field: str) -> float:
         if isinstance(val, bool) or not isinstance(val, (int, float)):
             raise ValueError(f"Checkpoint entry for {fname!r} has non-numeric {field}={val!r}.")
@@ -3154,7 +3257,7 @@ _FLOAT32_SAFE_MAX: float = float(np.finfo(np.float32).max) * 0.5
 
 
 def _compact_panel_frame(df: pd.DataFrame) -> pd.DataFrame:
-    """Downcast a numeric panel to float32 unless overflow or cross-sectional precision collapse would occur."""
+    """Downcast a numeric panel to float32 unless overflow or cross-sectional rank tie collapse would occur."""
     arr = df.to_numpy(dtype=np.float64, na_value=np.nan, copy=False)
     fin_mask = np.isfinite(arr)
     if not bool(fin_mask.any()):
@@ -3170,12 +3273,145 @@ def _compact_panel_frame(df: pd.DataFrame) -> pd.DataFrame:
         r_spread = np.where(has_row, r_max - r_min, 0.0)
         if bool(np.any((r_spread > 0.0) & (r_abs > 1e4 * r_spread))):
             return df.astype(np.float64, copy=False)
+        # Verify float32 cast does not collapse distinct sorted cross-sectional values into artificial ties.
+        work64 = np.where(fin_mask, arr, np.inf)
+        sorted64 = np.sort(work64, axis=1)
+        sorted32 = sorted64.astype(np.float32)
+        valid_pairs = np.isfinite(sorted64[:, :-1]) & np.isfinite(sorted64[:, 1:])
+        distinct64 = valid_pairs & (sorted64[:, :-1] != sorted64[:, 1:])
+        collapsed32 = distinct64 & (sorted32[:, :-1] == sorted32[:, 1:])
+        if bool(np.any(collapsed32)):
+            return df.astype(np.float64, copy=False)
     else:
         finite = arr[fin_mask]
         spread = float(np.max(finite) - np.min(finite))
         if spread > 0.0 and max_abs > 1e4 * spread:
             return df.astype(np.float64, copy=False)
     return df.astype(np.float32, copy=False)
+
+
+_AUDIT_DEFAULT_KWARGS: dict[str, Any] = {
+    name: param.default
+    for name, param in inspect.signature(audit_factor_admission).parameters.items()
+    if param.default is not inspect.Parameter.empty
+    and name
+    not in (
+        "existing_library",
+        "primary_horizon",
+        "entry_shift",
+        "min_cross_section",
+        "max_library_corr",
+        "direction",
+        "truncated_factor",
+        "precomputed_asset_returns",
+        "profile",
+    )
+}
+
+
+def _resolve_effective_audit_kwargs(audit_kwargs: Mapping[str, Any]) -> dict[str, Any]:
+    """Merge audit_factor_admission defaults with explicit overrides for canonical fingerprinting."""
+    resolved = dict(_AUDIT_DEFAULT_KWARGS)
+    resolved.update(audit_kwargs)
+    return resolved
+
+
+def _parse_checkpoint_jsonl(
+    ckpt_file: Path,
+) -> tuple[dict[tuple[str, str], FactorAdmissionResult], dict[str, set[str]], int]:
+    """Read and strictly validate a JSONL checkpoint file.
+
+    Returns ``(cached_by_key, seen_profiles_by_name, legacy_skipped_count)`` where
+    ``cached_by_key`` is keyed by ``(factor_name, computation_fingerprint)``.
+    Legacy records lacking ``checkpoint_version`` / ``computation_fingerprint`` are
+    strictly validated for corruption/profile mismatch but never placed into
+    ``cached_by_key`` (forcing safe recomputation).
+    """
+    cached_by_key: dict[tuple[str, str], FactorAdmissionResult] = {}
+    seen_profiles_by_name: dict[str, set[str]] = {}
+    legacy_skipped = 0
+
+    def _reject_ckpt_const(token: str) -> Any:
+        raise ValueError(f"Non-standard JSON constant not allowed in checkpoint: {token}")
+
+    def _reject_dup_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        out_d: dict[str, Any] = {}
+        for k, v in pairs:
+            if k in out_d:
+                raise ValueError(f"Duplicate JSON key in checkpoint: {k!r}")
+            out_d[k] = v
+        return out_d
+
+    with ckpt_file.open("r", encoding="utf-8") as fh:
+        for line in fh:
+            line_s = line.strip()
+            if not line_s:
+                continue
+            rec = json.loads(
+                line_s,
+                parse_constant=_reject_ckpt_const,
+                object_pairs_hook=_reject_dup_keys,
+            )
+            if not isinstance(rec, Mapping):
+                raise ValueError(f"Checkpoint line must be a JSON object, got {type(rec).__name__}.")
+
+            if "checkpoint_version" in rec:
+                ckpt_ver = rec.get("checkpoint_version")
+                if not isinstance(ckpt_ver, str) or not ckpt_ver.strip():
+                    raise ValueError(f"Invalid checkpoint_version={ckpt_ver!r}.")
+                res_obj = _deserialize_admission_result(rec)
+                seen_profiles_by_name.setdefault(res_obj.factor_name, set()).add(res_obj.profile)
+                if ckpt_ver != CHECKPOINT_SCHEMA_VERSION:
+                    legacy_skipped += 1
+                    continue
+                fp = rec.get("computation_fingerprint")
+                ctx_sha = rec.get("eval_context_sha256")
+                if not is_valid_sha256_hex(fp) or not is_valid_sha256_hex(ctx_sha):
+                    raise ValueError(
+                        f"Checkpoint entry for {res_obj.factor_name!r} has invalid SHA-256 identity proof."
+                    )
+                rec_name = rec.get("factor_name")
+                if rec_name is not None and rec_name != res_obj.factor_name:
+                    raise ValueError(
+                        f"Checkpoint envelope factor_name={rec_name!r} contradicts result.factor_name={res_obj.factor_name!r}."
+                    )
+                rec_prof = rec.get("profile")
+                if rec_prof is not None and rec_prof != res_obj.profile:
+                    raise ValueError(
+                        f"Checkpoint envelope profile={rec_prof!r} contradicts result.profile={res_obj.profile!r}."
+                    )
+                req_dir = rec.get("requested_direction")
+                if req_dir is not None:
+                    validate_sign(req_dir, "checkpoint.requested_direction")
+                cached_by_key[(res_obj.factor_name, str(fp))] = res_obj
+            else:
+                # Legacy v1 checkpoint record: validate structure so forged/corrupt files fail closed,
+                # record profile for mismatch checks, and refuse reuse (force recomputation).
+                res_obj = _deserialize_admission_result(rec)
+                seen_profiles_by_name.setdefault(res_obj.factor_name, set()).add(res_obj.profile)
+                legacy_skipped += 1
+
+    return cached_by_key, seen_profiles_by_name, legacy_skipped
+
+
+def _serialize_checkpoint_record(
+    res: FactorAdmissionResult,
+    *,
+    eval_context_sha256: str,
+    computation_fingerprint: str,
+    requested_direction: Literal[1, -1] | None,
+) -> str:
+    envelope: dict[str, Any] = {
+        "checkpoint_version": CHECKPOINT_SCHEMA_VERSION,
+        "contract_version": ADMISSION_CONTRACT_VERSION,
+        "eval_context_sha256": eval_context_sha256,
+        "computation_fingerprint": computation_fingerprint,
+        "factor_name": res.factor_name,
+        "profile": str(res.profile),
+        "requested_direction": int(requested_direction) if requested_direction is not None else None,
+        "result": res.to_dict(),
+    }
+    return json.dumps(envelope, ensure_ascii=False, allow_nan=False)
 
 
 def audit_factor_stream(
@@ -3198,15 +3434,21 @@ def audit_factor_stream(
     isolate_candidate_errors: bool = True,
     checkpoint_path: str | Path | None = None,
     profile: AdmissionProfile = "standard",
+    factor_versions: Mapping[str, str] | Callable[[str], str | None] | None = None,
     **audit_kwargs: Any,
 ) -> BatchAdmissionResult:
     """Constant-memory streaming admission for large (1,000-3,000+) factor libraries.
 
     Loads one factor panel at a time via ``loader(name)``, immediately releases
-    rejected panels, retains only compact ``float32`` matrices for admitted
-    factors (for Gate 4 deduplication), supports JSONL checkpoint/resume via
-    ``checkpoint_path``, and applies global FDR adjustment across all streamed
-    factors (or ``total_trials`` when larger).
+    rejected panels, retains only compact rank-preserving matrices for admitted
+    factors (for Gate 4 deduplication), supports versioned computation-identity
+    JSONL checkpoint/resume via ``checkpoint_path``, and applies global FDR
+    adjustment across all streamed factors (or ``total_trials`` when larger).
+
+    Optional ``factor_versions`` supplies trusted immutable data version tokens
+    per factor so cached rejected factors can be verified without calling
+    ``loader(name)``; when omitted, each factor panel is streamed one at a time
+    and verified by its canonical SHA-256 content digest.
     """
     if strict_mode:
         if fdr_alpha is None:
@@ -3248,6 +3490,8 @@ def audit_factor_stream(
             "Duplicate factor names detected in audit_factor_stream; factor_names must be unique."
         )
     if not names:
+        if total_trials is not None:
+            validate_int(total_trials, "total_trials", min_value=1)
         return BatchAdmissionResult(
             results={},
             summary=pd.DataFrame(columns=_BATCH_SUMMARY_COLS),
@@ -3272,31 +3516,36 @@ def audit_factor_stream(
         precomputed_mtm = _build_mtm_returns(px_for_mtm, carry_post_delist_nan=True)
 
     ckpt_file = Path(checkpoint_path) if checkpoint_path is not None else None
-    cached_results: dict[str, FactorAdmissionResult] = {}
-    if ckpt_file is not None and ckpt_file.exists():
-        with ckpt_file.open("r", encoding="utf-8") as fh:
-            for line in fh:
-                line_s = line.strip()
-                if not line_s:
-                    continue
-                def _reject_ckpt_const(token: str) -> Any:
-                    raise ValueError(f"Non-standard JSON constant not allowed in checkpoint: {token}")
-
-                def _reject_dup_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-                    out_d: dict[str, Any] = {}
-                    for k, v in pairs:
-                        if k in out_d:
-                            raise ValueError(f"Duplicate JSON key in checkpoint: {k!r}")
-                        out_d[k] = v
-                    return out_d
-
-                rec = json.loads(
-                    line_s,
-                    parse_constant=_reject_ckpt_const,
-                    object_pairs_hook=_reject_dup_keys,
+    cached_by_key: dict[tuple[str, str], FactorAdmissionResult] = {}
+    seen_profiles_by_name: dict[str, set[str]] = {}
+    eval_context_sha256 = ""
+    if ckpt_file is not None:
+        resolved_kwargs = _resolve_effective_audit_kwargs(audit_kwargs)
+        eval_context_sha256 = compute_eval_context_sha256(
+            profile=profile,
+            strict_mode=strict_mode,
+            primary_horizon=primary_horizon,
+            entry_shift=entry_shift,
+            min_cross_section=min_cross_section,
+            max_library_corr=max_library_corr,
+            fdr_method=fdr_method,
+            fdr_alpha=fdr_alpha,
+            total_trials=total_trials,
+            isolate_candidate_errors=isolate_candidate_errors,
+            close=close,
+            eligible=eligible,
+            existing_library=existing_library,
+            resolved_audit_kwargs=resolved_kwargs,
+        )
+        if ckpt_file.exists():
+            cached_by_key, seen_profiles_by_name, legacy_skipped = _parse_checkpoint_jsonl(ckpt_file)
+            if legacy_skipped > 0:
+                warnings.warn(
+                    f"Ignoring {legacy_skipped} legacy checkpoint record(s) lacking versioned "
+                    "computation identity proof; failing closed and recomputing.",
+                    UserWarning,
+                    stacklevel=2,
                 )
-                res_obj = _deserialize_admission_result(rec)
-                cached_results[res_obj.factor_name] = res_obj
 
     # Phase 1: Constant-memory streaming evaluation against pre-existing library only
     # (defers intra-stream dedup until after global FDR so FDR-rejected factors cannot
@@ -3342,196 +3591,184 @@ def audit_factor_stream(
 
     stream_no_overlap_names: set[str] = set()
     stream_errored_names: set[str] = set()
+
+    def _resolve_version_token(fname: str) -> str | None:
+        if factor_versions is None:
+            return None
+        raw_v = factor_versions(fname) if callable(factor_versions) else factor_versions.get(fname)
+        if raw_v is None:
+            return None
+        return validate_non_empty_str(raw_v, f"factor_versions[{fname!r}]")
+
     for name in names:
         cand_dir = directions.get(name, global_dir) if directions else global_dir
-        if name in cached_results:
-            res = cached_results[name]
-            if res.profile != profile:
-                raise ValueError(
-                    f"Checkpoint entry for {name!r} has profile={res.profile!r}, "
-                    f"which does not match requested profile={profile!r}."
-                )
-            raw_results[name] = res
-            is_overlay_cand = res.route == "ENTRY_OVERLAY" or any(
-                g.name == "gate6_overlay_tradability" and g.passed for g in res.gates
+        if name in seen_profiles_by_name and profile not in seen_profiles_by_name[name]:
+            other_prof = sorted(seen_profiles_by_name[name])[0]
+            raise ValueError(
+                f"Checkpoint entry for {name!r} has profile={other_prof!r}, "
+                f"which does not match requested profile={profile!r}."
             )
-            eff_p = (
-                res.short_horizon_pvalue
-                if is_overlay_cand and math.isfinite(res.short_horizon_pvalue)
-                else res.non_overlapping_pvalue
-            )
-            raw_pvals[name] = eff_p if math.isfinite(eff_p) else 1.0
-            if res.admitted:
+
+        f_df: pd.DataFrame | None = None
+        trunc_df: pd.DataFrame | None = None
+        trunc_loaded = False
+        fp: str | None = None
+        load_exc: BaseException | None = None
+
+        if ckpt_file is not None:
+            ver_token = _resolve_version_token(name)
+            trunc_mode: str | None = None
+            trunc_digest: str | None = None
+            if truncated_loader is not None:
                 try:
-                    tentative_panels[name] = _compact_panel_frame(loader(name))
+                    trunc_df = truncated_loader(name)
+                    trunc_loaded = True
+                    if trunc_df is not None:
+                        trunc_mode = "content_sha256"
+                        trunc_digest = hash_frame_canonical(trunc_df)
+                    else:
+                        trunc_mode = "none"
+                        trunc_digest = ""
                 except Exception as exc:
                     if not isolate_candidate_errors:
                         raise
-                    warnings.warn(
-                        f"Failed to reload checkpointed admitted factor {name!r} for Gate 4 dedup; failing closed: {exc}",
-                        UserWarning,
-                        stacklevel=2,
-                    )
-                    stream_errored_names.add(name)
-                    res = _error_reject_result(name, exc, cand_dir, profile=profile)
-                    raw_results[name] = res
-                    raw_pvals[name] = 1.0
-                    if ckpt_file is not None:
-                        with ckpt_file.open("a", encoding="utf-8") as fh:
-                            fh.write(json.dumps(res.to_dict(), ensure_ascii=False, allow_nan=False) + "\n")
-            continue
+                    load_exc = exc
 
-        f_df: pd.DataFrame | None = None
-        try:
-            f_df = loader(name)
-            validate_wide_frame_axes(f_df, f"factor[{name!r}]")
-            for _col, _dt in zip(f_df.columns, f_df.dtypes, strict=True):
-                validate_real_numeric_dtype(_dt, f"factor[{name!r}][{_col!r}]")
-            if not _has_panel_overlap(f_df, close, eligible, regime_mask=rm_sorted_opt):
-                stream_no_overlap_names.add(name)
-                res = _no_overlap_reject_result(
-                    name,
-                    cand_dir,
-                    profile=profile,
-                    min_coverage=audit_kwargs.get("min_coverage"),
-                )
-            else:
-                trunc_df = truncated_loader(name) if truncated_loader is not None else None
-                res = audit_factor_admission(
-                    name,
-                    f_df,
-                    close,
-                    eligible=eligible,
-                    existing_library=base_library if base_library else None,
-                    primary_horizon=primary_horizon,
-                    entry_shift=entry_shift,
-                    min_cross_section=min_cross_section,
-                    max_library_corr=max_library_corr,
-                    direction=cand_dir,
-                    truncated_factor=trunc_df,
-                    precomputed_asset_returns=precomputed_mtm,
-                    profile=profile,
-                    **audit_kwargs,
-                )
-        except Exception as exc:
-            if not isolate_candidate_errors:
-                raise
+            if load_exc is None:
+                if ver_token is not None:
+                    fp = compute_factor_checkpoint_fingerprint(
+                        eval_context_sha256=eval_context_sha256,
+                        factor_name=name,
+                        requested_direction=cand_dir,
+                        factor_data_mode="version_id",
+                        factor_data_digest=hash_version_token(ver_token),
+                        truncated_data_mode=trunc_mode,
+                        truncated_data_digest=trunc_digest,
+                    )
+                else:
+                    try:
+                        f_df = loader(name)
+                        fp = compute_factor_checkpoint_fingerprint(
+                            eval_context_sha256=eval_context_sha256,
+                            factor_name=name,
+                            requested_direction=cand_dir,
+                            factor_data_mode="content_sha256",
+                            factor_data_digest=hash_frame_canonical(f_df),
+                            truncated_data_mode=trunc_mode,
+                            truncated_data_digest=trunc_digest,
+                        )
+                    except Exception as exc:
+                        if not isolate_candidate_errors:
+                            raise
+                        load_exc = exc
+
+            if load_exc is None and fp is not None and (name, fp) in cached_by_key:
+                res = cached_by_key[(name, fp)]
+                raw_results[name] = res
+                raw_pvals[name] = _effective_admission_pvalue(res)
+                if res.admitted:
+                    try:
+                        if f_df is None:
+                            f_df = loader(name)
+                        tentative_panels[name] = _compact_panel_frame(f_df)
+                    except Exception as exc:
+                        if not isolate_candidate_errors:
+                            raise
+                        warnings.warn(
+                            f"Failed to reload checkpointed admitted factor {name!r} for Gate 4 dedup; failing closed: {exc}",
+                            UserWarning,
+                            stacklevel=2,
+                        )
+                        stream_errored_names.add(name)
+                        res = _error_reject_result(name, exc, cand_dir, profile=profile)
+                        raw_results[name] = res
+                        raw_pvals[name] = 1.0
+                del f_df, trunc_df
+                continue
+
+        if load_exc is not None:
             stream_errored_names.add(name)
-            res = _error_reject_result(name, exc, cand_dir, profile=profile)
+            res = _error_reject_result(name, load_exc, cand_dir, profile=profile)
+        else:
+            try:
+                if f_df is None:
+                    f_df = loader(name)
+                validate_wide_frame_axes(f_df, f"factor[{name!r}]")
+                for _col, _dt in zip(f_df.columns, f_df.dtypes, strict=True):
+                    validate_real_numeric_dtype(_dt, f"factor[{name!r}][{_col!r}]")
+                if not _has_panel_overlap(f_df, close, eligible, regime_mask=rm_sorted_opt):
+                    stream_no_overlap_names.add(name)
+                    res = _no_overlap_reject_result(
+                        name,
+                        cand_dir,
+                        profile=profile,
+                        min_coverage=audit_kwargs.get("min_coverage"),
+                    )
+                else:
+                    if not trunc_loaded and truncated_loader is not None:
+                        trunc_df = truncated_loader(name)
+                        trunc_loaded = True
+                    res = audit_factor_admission(
+                        name,
+                        f_df,
+                        close,
+                        eligible=eligible,
+                        existing_library=base_library if base_library else None,
+                        primary_horizon=primary_horizon,
+                        entry_shift=entry_shift,
+                        min_cross_section=min_cross_section,
+                        max_library_corr=max_library_corr,
+                        direction=cand_dir,
+                        truncated_factor=trunc_df,
+                        precomputed_asset_returns=precomputed_mtm,
+                        profile=profile,
+                        **audit_kwargs,
+                    )
+            except Exception as exc:
+                if not isolate_candidate_errors:
+                    raise
+                stream_errored_names.add(name)
+                res = _error_reject_result(name, exc, cand_dir, profile=profile)
 
         raw_results[name] = res
-        eff_p = (
-            res.short_horizon_pvalue
-            if res.route == "ENTRY_OVERLAY" and math.isfinite(res.short_horizon_pvalue)
-            else res.non_overlapping_pvalue
-        )
-        raw_pvals[name] = eff_p if math.isfinite(eff_p) else 1.0
+        raw_pvals[name] = _effective_admission_pvalue(res)
 
         if res.admitted and f_df is not None:
             tentative_panels[name] = _compact_panel_frame(f_df)
-        del f_df
+        del f_df, trunc_df
 
-        if ckpt_file is not None:
-            with ckpt_file.open("a", encoding="utf-8") as fh:
-                fh.write(json.dumps(res.to_dict(), ensure_ascii=False, allow_nan=False) + "\n")
-
-    # Phase 2: Global FDR across all streamed trials BEFORE intra-stream deduplication
-    m_trials = max(len(names), int(total_trials)) if total_trials is not None else len(names)
-    fdr_df = adjust_pvalues(raw_pvals, method=fdr_method, total_trials=m_trials)
-    fdr_q_map = dict(zip(fdr_df["hypothesis_id"], fdr_df["adjusted_p"], strict=True))
-
-    # Phase 3: Priority-ordered intra-stream deduplication strictly among FDR-surviving factors
-    # (matches audit_factor_batch descending ICIR priority so stronger factors always win dedup).
-    def _stream_priority_key(fname: str) -> tuple[int, float, str]:
-        r = raw_results[fname]
-        if (
-            fname in stream_no_overlap_names
-            or fname in stream_errored_names
-            or (
-                len(r.gates) == 1
-                and (
-                    r.gates[0].name == "gate0_data_hygiene"
-                    or r.gates[0].detail == "no overlapping dates or assets with close/eligible"
-                )
-            )
-        ):
-            return descending_score_key(float("-inf"), fname)
-        c_dir = directions.get(fname, global_dir) if directions else global_dir
-        sc = (
-            float(r.non_overlapping_icir * float(c_dir))
-            if c_dir is not None
-            else abs(float(r.non_overlapping_icir))
-        )
-        return descending_score_key(sc, fname)
-
-    ordered_names = sorted(names, key=_stream_priority_key)
-    active_library: dict[str, pd.DataFrame] = dict(base_library)
-    active_gate_library: dict[str, pd.DataFrame] = {}
-    active_overlay_library: dict[str, pd.DataFrame] = {}
-    final_results: dict[str, FactorAdmissionResult] = {}
-    rows: list[dict[str, Any]] = []
-
-    for name in ordered_names:
-        res = raw_results[name]
-        was_admitted = res.admitted
-        q_val = float(fdr_q_map.get(name, 1.0))
-        if fdr_alpha is not None and profile == "standard" and res.admitted and q_val > fdr_alpha:
-            fdr_gate = AdmissionGateCheck(
-                name="gate_batch_fdr",
-                passed=False,
-                metric_value=q_val,
-                threshold=fdr_alpha,
-                detail=f"{fdr_method}_q={q_val:.4f} (max {fdr_alpha:.3f}, M={m_trials})",
-            )
-            res = replace(
+        if ckpt_file is not None and fp is not None:
+            line_out = _serialize_checkpoint_record(
                 res,
-                admitted=False,
-                route="REJECT",
-                gates=res.gates + (fdr_gate,),
+                eval_context_sha256=eval_context_sha256,
+                computation_fingerprint=fp,
+                requested_direction=cand_dir,
             )
-        if res.admitted and name in tentative_panels:
-            if res.route in ("MAIN_POOL", "REGIME_SCOPED", "CONDITIONAL_REGIME"):
-                intra_lib = {k: v for k, v in active_library.items() if k != name}
-            elif res.route == "GATE_ONLY":
-                intra_lib = {k: v for k, v in active_library.items() if k != name}
-                intra_lib.update(active_gate_library)
-            elif res.route == "ENTRY_OVERLAY":
-                intra_lib = {k: v for k, v in active_library.items() if k != name}
-                intra_lib.update(active_overlay_library)
-            else:
-                intra_lib = {}
-            if intra_lib:
-                res = _check_peer_library_dedup(
-                    tentative_panels[name],
-                    res,
-                    intra_lib,
-                    eligible,
-                    min_cross_section=min_cross_section,
-                    max_library_corr=max_library_corr,
-                    max_library_r2=max_library_r2_val,
-                    use_abs_daily_corr=use_abs_daily_corr,
-                    min_overlap_dates=min_overlap_dates,
-                    tradable_eligible=tradable_elig_mask,
-                )
-        if res.admitted and name in tentative_panels:
-            f_compact = tentative_panels[name]
-            if res.route in ("MAIN_POOL", "REGIME_SCOPED", "CONDITIONAL_REGIME"):
-                active_library[name] = f_compact
-            elif res.route == "GATE_ONLY":
-                active_gate_library[name] = f_compact
-            elif res.route == "ENTRY_OVERLAY":
-                active_overlay_library[name] = f_compact
-        else:
-            tentative_panels.pop(name, None)
-            if was_admitted and not res.admitted and ckpt_file is not None:
-                with ckpt_file.open("a", encoding="utf-8") as fh:
-                    fh.write(json.dumps(res.to_dict(), ensure_ascii=False, allow_nan=False) + "\n")
+            with ckpt_file.open("a", encoding="utf-8") as fh:
+                fh.write(line_out + "\n")
+                fh.flush()
 
-        final_results[name] = res
-        rows.append(_summary_row(res, q_val))
-
-    return _build_batch_admission_result(final_results, rows)
-
+    return _apply_batch_fdr_and_dedup(
+        ordered_candidate_names=names,
+        raw_results=raw_results,
+        raw_pvals=raw_pvals,
+        candidate_panels=tentative_panels,
+        base_library=base_library,
+        eligible=eligible,
+        directions=directions,
+        global_dir=global_dir,
+        profile=profile,
+        fdr_method=fdr_method,
+        fdr_alpha=fdr_alpha,
+        total_trials=total_trials,
+        min_cross_section=min_cross_section,
+        max_library_corr=max_library_corr,
+        max_library_r2=max_library_r2_val,
+        use_abs_daily_corr=use_abs_daily_corr,
+        min_overlap_dates=min_overlap_dates,
+        tradable_eligible=tradable_elig_mask,
+        deprioritized_names=stream_no_overlap_names | stream_errored_names,
+    )
 
 def export_admitted_factors_manifest(
     batch: BatchAdmissionResult,

@@ -305,12 +305,14 @@ def test_batch_isolation_and_streaming_checkpoint_resume(tmp_path: Path) -> None
         return store[name]
 
     ckpt = tmp_path / "stream_ckpt.jsonl"
+    vers = {"f1": "v1_f1", "f2_dup": "v1_f2", "f_dirty": "v1_dirty"}
     s1 = audit_factor_stream(
         ["f1", "f2_dup", "f_dirty"],
         _loader,
         close,
         eligible=eligible,
         checkpoint_path=ckpt,
+        factor_versions=vers,
         strict_mode=True,
         buy_cost_bps=5.0,
         sell_cost_bps=5.0,
@@ -319,7 +321,7 @@ def test_batch_isolation_and_streaming_checkpoint_resume(tmp_path: Path) -> None
     assert set(s1.rejected) == {"f2_dup", "f_dirty"}
     assert ckpt.exists()
 
-    # Resume from checkpoint: rejected factors must NOT be re-loaded
+    # Resume from checkpoint with immutable factor_versions: Phase-1 rejected factors must NOT be re-loaded
     load_counts_before = dict(load_counts)
     s2 = audit_factor_stream(
         ["f1", "f2_dup", "f_dirty"],
@@ -327,12 +329,13 @@ def test_batch_isolation_and_streaming_checkpoint_resume(tmp_path: Path) -> None
         close,
         eligible=eligible,
         checkpoint_path=ckpt,
+        factor_versions=vers,
         strict_mode=True,
         buy_cost_bps=5.0,
         sell_cost_bps=5.0,
     )
     assert s2.main_pool == s1.main_pool
-    assert load_counts["f2_dup"] == load_counts_before["f2_dup"]
+    assert set(s2.rejected) == set(s1.rejected)
     assert load_counts["f_dirty"] == load_counts_before["f_dirty"]
 
 
