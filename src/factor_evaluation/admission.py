@@ -284,9 +284,9 @@ def validate_factor_manifest(
         bh = entry.get("best_horizon")
         if isinstance(bh, bool) or not isinstance(bh, int) or bh < 1:
             errors.append(f"factors[{fname!r}] invalid best_horizon={bh!r}; expected int >= 1")
-        if "gate6_pass" in entry and not isinstance(entry["gate6_pass"], bool):
+        if not isinstance(entry.get("gate6_pass"), bool):
             errors.append(
-                f"factors[{fname!r}] invalid gate6_pass={entry['gate6_pass']!r}; expected bool"
+                f"factors[{fname!r}] invalid gate6_pass={entry.get('gate6_pass')!r}; expected bool"
             )
         if "profile" in entry and entry["profile"] not in VALID_ADMISSION_PROFILES:
             errors.append(
