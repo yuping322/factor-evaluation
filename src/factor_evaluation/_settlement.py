@@ -134,7 +134,7 @@ def solve_rebalance(
             excess_val = np.maximum(v_total * target_weights - floor_vals, 0.0)
             delta_w = excess_val / rem_v
             dw_sum = float(delta_w.sum())
-            if dw_sum > 1.0 + 1e-12:
+            if dw_sum > 1.0:
                 delta_w = delta_w / dw_sum
 
         dw_sum = float(delta_w.sum())
@@ -189,7 +189,7 @@ def solve_rebalance(
                     z_val = z_next
 
         a_post = floor_vals + max(0.0, z_val - f_total) * delta_w
-        cash_after = max(0.0, z_val - f_total) * (1.0 - dw_sum)
+        cash_after = max(0.0, z_val - f_total) * max(0.0, 1.0 - dw_sum)
     trade_values = a_post - a_pre
     buy_arr = np.maximum(trade_values, 0.0)
     sell_arr = np.maximum(-trade_values, 0.0)

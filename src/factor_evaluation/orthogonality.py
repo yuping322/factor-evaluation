@@ -314,12 +314,24 @@ def tail_crash_correlation(
     b_arr = df["b"].to_numpy(dtype=np.float64)
 
     def _pearson_safe(x: np.ndarray, y: np.ndarray) -> float:
-        if x.size < 2 or is_constant_1d(x) or is_constant_1d(y):
+        if x.size < 2:
             return math.nan
-        dx = x - float(np.mean(x))
-        dy = y - float(np.mean(y))
-        den = math.sqrt(float(np.dot(dx, dx) * np.dot(dy, dy)))
-        return float(np.clip(np.dot(dx, dy) / den, -1.0, 1.0)) if den > 0.0 else math.nan
+        mx = float(np.mean(x))
+        my = float(np.mean(y))
+        dx = x - mx
+        dy = y - my
+        sx = float(np.max(np.abs(dx)))
+        sy = float(np.max(np.abs(dy)))
+        if sx <= 0.0 or sy <= 0.0 or not (math.isfinite(sx) and math.isfinite(sy)):
+            return math.nan
+        dx_s = dx / sx
+        dy_s = dy / sy
+        sd_x = math.sqrt(float(np.dot(dx_s, dx_s)) / float(x.size)) * sx
+        sd_y = math.sqrt(float(np.dot(dy_s, dy_s)) / float(y.size)) * sy
+        if sd_x <= STD_TOL * max(1.0, abs(mx)) or sd_y <= STD_TOL * max(1.0, abs(my)):
+            return math.nan
+        den = math.sqrt(float(np.dot(dx_s, dx_s))) * math.sqrt(float(np.dot(dy_s, dy_s)))
+        return float(np.clip(np.dot(dx_s, dy_s) / den, -1.0, 1.0)) if den > 0.0 else math.nan
 
     full_c = _pearson_safe(a_arr, b_arr)
     tail_c = (

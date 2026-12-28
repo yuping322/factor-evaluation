@@ -11,7 +11,7 @@ from dataclasses import dataclass
 import numpy as np
 import pandas as pd
 
-from factor_evaluation._groups import STD_TOL, is_constant_1d
+from factor_evaluation._groups import STD_TOL
 from factor_evaluation._validate import (
     validate_and_reindex_eligible,
     validate_and_sort_time_series,
@@ -39,11 +39,23 @@ class PureFactorReturnResult:
 
 
 
+def _safe_std_1d(x: np.ndarray, *, ddof: int = 0) -> float:
+    n = int(x.size)
+    if n <= ddof:
+        return 0.0
+    xc = x - float(np.mean(x))
+    scale = float(np.max(np.abs(xc)))
+    if not math.isfinite(scale) or scale <= 0.0:
+        return 0.0
+    xs = xc / scale
+    return float(math.sqrt(float(np.dot(xs, xs)) / float(n - ddof)) * scale)
+
+
 def _zscore_1d(x: np.ndarray) -> np.ndarray:
     xc = x - float(np.mean(x))
-    sd = float(np.std(xc, ddof=0))
-    if is_constant_1d(x) or sd <= STD_TOL:
-        return np.zeros_like(xc)
+    sd = _safe_std_1d(x, ddof=0)
+    if not math.isfinite(sd) or sd <= STD_TOL * max(1.0, abs(float(np.mean(x)))):
+        return np.zeros_like(xc, dtype=np.float64)
     return xc / sd
 
 
@@ -52,9 +64,9 @@ def _const_safe_sharpe_and_t(vals: np.ndarray, periods_per_year: int) -> tuple[f
     if n < 2:
         return 0.0, 0.0, 0.0
     mu = float(np.mean(vals))
-    sd = float(np.std(vals, ddof=1))
+    sd = _safe_std_1d(vals, ddof=1)
     ann = mu * periods_per_year
-    if is_constant_1d(vals) or sd <= 1e-12 * max(1.0, abs(mu)):
+    if not math.isfinite(sd) or sd <= 1e-12 * max(1.0, abs(mu)):
         if mu > 1e-12:
             return math.inf, math.inf, ann
         if mu < -1e-12:
@@ -205,6 +217,8 @@ def pure_factor_returns(
             except np.linalg.LinAlgError:
                 beta = np.linalg.lstsq(xtx + reg, xw.T @ yw, rcond=None)[0]
 
+        if not np.all(np.isfinite(beta)):
+            continue
         pure_list[t] = float(beta[1])
         if k_styles > 0:
             style_ret[t] = beta[2:]

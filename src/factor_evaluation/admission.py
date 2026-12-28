@@ -32,6 +32,7 @@ from factor_evaluation._validate import (
     validate_naive_timestamp,
     validate_non_empty_str,
     validate_numeric_frame,
+    validate_real_numeric_dtype,
     validate_sign,
     validate_wide_frame_axes,
 )
@@ -668,6 +669,8 @@ def _max_library_r2(
         X = np.column_stack([_rank_gaussian_1d(lib_arrs[j][t, idx]) for j in kept_indices])
         X = X - X.mean(axis=0, keepdims=True)
         coef, _, _, _ = np.linalg.lstsq(X, y, rcond=None)
+        if not np.all(np.isfinite(coef)):
+            continue
         resid = y - X @ coef
         ss_res = float(np.dot(resid, resid))
         r2_t = max(0.0, min(1.0, 1.0 - ss_res / ss_tot))
@@ -1039,6 +1042,8 @@ def _neutralize_for_gate7(
 
         if X is not None and k_eff > 0:
             coef, _, _, _ = np.linalg.lstsq(X, y, rcond=None)
+            if not np.all(np.isfinite(coef)):
+                continue
             resid = y - X @ coef
         else:
             resid = y
@@ -1514,6 +1519,8 @@ def audit_factor_admission(
         min_top_vs_mid_spread = validate_float(min_top_vs_mid_spread, "min_top_vs_mid_spread")
 
     validate_wide_frame_axes(factor, "factor")
+    for _col, _dt in zip(factor.columns, factor.dtypes, strict=True):
+        validate_real_numeric_dtype(_dt, f"factor[{_col!r}]")
     if execution_price is not None:
         validate_wide_frame_axes(execution_price, "execution_price")
         validate_numeric_frame(execution_price, "execution_price")
@@ -1588,7 +1595,7 @@ def audit_factor_admission(
                 detail=(
                     f"is_causal={pit_res.passes}, max_abs_diff={pit_res.max_abs_diff:.3e}, "
                     f"n_changed={pit_res.n_changed_cells}/{pit_res.n_compared_cells}, "
-                    f"cutoff={pit_res.cutoff_date.date()}"
+                    f"cutoff={pit_res.cutoff_date.date() if pd.notna(pit_res.cutoff_date) else 'NaT'}"
                 ),
             )
 
@@ -2804,6 +2811,8 @@ def audit_factor_batch(
     if not isolate_candidate_errors:
         for cand_name, cand_df in candidates.items():
             validate_wide_frame_axes(cand_df, f"candidates[{cand_name!r}]")
+            for _col, _dt in zip(cand_df.columns, cand_df.dtypes, strict=True):
+                validate_real_numeric_dtype(_dt, f"candidates[{cand_name!r}][{_col!r}]")
 
     global_dir_raw = audit_kwargs.pop("direction", None)
     global_dir: Literal[1, -1] | None = (
@@ -2859,6 +2868,8 @@ def audit_factor_batch(
         try:
             if isolate_candidate_errors:
                 validate_wide_frame_axes(f_df, f"candidates[{name!r}]")
+                for _col, _dt in zip(f_df.columns, f_df.dtypes, strict=True):
+                    validate_real_numeric_dtype(_dt, f"candidates[{name!r}][{_col!r}]")
             if not _has_panel_overlap(f_df, close, eligible, regime_mask=rm_sorted_opt):
                 no_overlap_names.add(name)
                 res = _no_overlap_reject_result(
@@ -3035,20 +3046,55 @@ def _deserialize_admission_result(obj: Mapping[str, Any]) -> FactorAdmissionResu
     raw_gates = obj.get("gates", [])
     if not isinstance(raw_gates, list):
         raise ValueError(f"Checkpoint entry for {fname!r} has non-list 'gates'.")
-    gates = tuple(
-        AdmissionGateCheck(
-            name=str(g["name"]),
-            passed=bool(g["passed"]),
-            metric_value=float("nan") if g.get("metric_value") is None else float(g["metric_value"]),
-            threshold=float("nan") if g.get("threshold") is None else float(g["threshold"]),
-            detail=str(g.get("detail", "")),
+    def _strict_float(val: Any, field: str) -> float:
+        if isinstance(val, bool) or not isinstance(val, (int, float)):
+            raise ValueError(f"Checkpoint entry for {fname!r} has non-numeric {field}={val!r}.")
+        fval = float(val)
+        if not math.isfinite(fval):
+            raise ValueError(f"Checkpoint entry for {fname!r} has non-finite {field}={val!r}.")
+        return fval
+
+    def _strict_int(key: str, default: int = 0) -> int:
+        v = obj.get(key)
+        if v is None:
+            return default
+        if isinstance(v, bool) or not isinstance(v, int):
+            raise ValueError(f"Checkpoint entry for {fname!r} has non-integer {key}={v!r}.")
+        return v
+
+    gates_list: list[AdmissionGateCheck] = []
+    for idx_g, g in enumerate(raw_gates):
+        if not isinstance(g, Mapping):
+            raise ValueError(f"Checkpoint entry for {fname!r} has non-object gate[{idx_g}]={g!r}.")
+        g_name = validate_non_empty_str(g.get("name"), f"checkpoint.gates[{idx_g}].name")
+        g_passed = g.get("passed")
+        if not isinstance(g_passed, bool):
+            raise ValueError(
+                f"Checkpoint entry for {fname!r} has non-boolean gate[{g_name!r}].passed={g_passed!r}."
+            )
+        mv = g.get("metric_value")
+        tv = g.get("threshold")
+        gates_list.append(
+            AdmissionGateCheck(
+                name=g_name,
+                passed=g_passed,
+                metric_value=float("nan") if mv is None else _strict_float(mv, f"gates[{g_name!r}].metric_value"),
+                threshold=float("nan") if tv is None else _strict_float(tv, f"gates[{g_name!r}].threshold"),
+                detail=str(g.get("detail", "")),
+            )
         )
-        for g in raw_gates
-    )
+    gates = tuple(gates_list)
 
     def _f(key: str, default: float = float("nan")) -> float:
         v = obj.get(key)
-        return default if v is None else float(v)
+        return default if v is None else _strict_float(v, key)
+
+    lifecycle_raw = obj.get("lifecycle_state", "WATCHLIST")
+    if not isinstance(lifecycle_raw, str) or not lifecycle_raw.strip():
+        raise ValueError(
+            f"Checkpoint entry for {fname!r} has invalid lifecycle_state={lifecycle_raw!r}; expected non-empty string."
+        )
+    lifecycle_val: FactorLifecycleState = lifecycle_raw  # type: ignore[assignment]
 
     return FactorAdmissionResult(
         factor_name=fname,
@@ -3060,7 +3106,7 @@ def _deserialize_admission_result(obj: Mapping[str, Any]) -> FactorAdmissionResu
         second_half_ic=_f("second_half_ic", 0.0),
         half_life_days=_f("half_life_days", 0.0),
         max_library_corr=_f("max_library_corr", 0.0),
-        lifecycle_state=obj.get("lifecycle_state", "WATCHLIST"),
+        lifecycle_state=lifecycle_val,
         effective_direction=eff_dir_val,
         top_group_cagr=_f("top_group_cagr"),
         top_active_excess=_f("top_active_excess"),
@@ -3075,10 +3121,10 @@ def _deserialize_admission_result(obj: Mapping[str, Any]) -> FactorAdmissionResu
         stress_top_active_excess=_f("stress_top_active_excess"),
         neutralized_icir=_f("neutralized_icir"),
         ic_retention_ratio=_f("ic_retention_ratio"),
-        non_overlapping_n=int(obj.get("non_overlapping_n", 0)),
+        non_overlapping_n=_strict_int("non_overlapping_n", 0),
         valid_regime=str(obj.get("valid_regime", "")),
         target_regimes=tuple(str(x) for x in obj.get("target_regimes", ())),
-        regime_affinity=int(obj.get("regime_affinity", 0)),
+        regime_affinity=_strict_int("regime_affinity", 0),
         conditional_icir_by_regime=(
             {
                 str(k): (float("nan") if v is None else float(v))
@@ -3093,7 +3139,7 @@ def _deserialize_admission_result(obj: Mapping[str, Any]) -> FactorAdmissionResu
             if isinstance(obj.get("conditional_audit_meta"), Mapping)
             else None
         ),
-        eval_window_days=int(obj.get("eval_window_days", 0)),
+        eval_window_days=_strict_int("eval_window_days", 0),
         short_horizon_pvalue=_f("short_horizon_pvalue"),
         profile=_parse_checkpoint_profile(obj.get("profile", "standard")),
     )
@@ -3104,7 +3150,7 @@ _FLOAT32_SAFE_MAX: float = float(np.finfo(np.float32).max) * 0.5
 
 def _compact_panel_frame(df: pd.DataFrame) -> pd.DataFrame:
     """Downcast a numeric panel to float32 unless overflow or cross-sectional precision collapse would occur."""
-    arr = df.to_numpy(dtype=np.float64, copy=False)
+    arr = df.to_numpy(dtype=np.float64, na_value=np.nan, copy=False)
     fin_mask = np.isfinite(arr)
     if not bool(fin_mask.any()):
         return df.astype(np.float32, copy=False)
@@ -3289,6 +3335,8 @@ def audit_factor_stream(
     if ckpt_file is not None:
         ckpt_file.parent.mkdir(parents=True, exist_ok=True)
 
+    stream_no_overlap_names: set[str] = set()
+    stream_errored_names: set[str] = set()
     for name in names:
         cand_dir = directions.get(name, global_dir) if directions else global_dir
         if name in cached_results:
@@ -3332,6 +3380,7 @@ def audit_factor_stream(
             f_df = loader(name)
             validate_wide_frame_axes(f_df, f"factor[{name!r}]")
             if not _has_panel_overlap(f_df, close, eligible, regime_mask=rm_sorted_opt):
+                stream_no_overlap_names.add(name)
                 res = _no_overlap_reject_result(
                     name,
                     cand_dir,
@@ -3359,6 +3408,7 @@ def audit_factor_stream(
         except Exception as exc:
             if not isolate_candidate_errors:
                 raise
+            stream_errored_names.add(name)
             res = _error_reject_result(name, exc, cand_dir, profile=profile)
 
         raw_results[name] = res
@@ -3386,6 +3436,18 @@ def audit_factor_stream(
     # (matches audit_factor_batch descending ICIR priority so stronger factors always win dedup).
     def _stream_priority_key(fname: str) -> tuple[int, float, str]:
         r = raw_results[fname]
+        if (
+            fname in stream_no_overlap_names
+            or fname in stream_errored_names
+            or (
+                len(r.gates) == 1
+                and (
+                    r.gates[0].name == "error"
+                    or r.gates[0].detail == "no overlapping dates or assets with close/eligible"
+                )
+            )
+        ):
+            return descending_score_key(float("-inf"), fname)
         c_dir = directions.get(fname, global_dir) if directions else global_dir
         sc = (
             float(r.non_overlapping_icir * float(c_dir))

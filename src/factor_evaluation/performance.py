@@ -71,7 +71,9 @@ def summarize_portfolios(
         rel_df = path.relative
         bench_r = rel_df["benchmark_return"].iloc[1:].to_numpy(dtype=np.float64, copy=False)
         bench_end_nav = float(rel_df["benchmark_nav"].iloc[-1])
-        bench_has_gap = bool(np.isnan(bench_r).any() or math.isnan(bench_end_nav))
+        bench_has_gap = bool(
+            np.isnan(bench_r).any() or not math.isfinite(bench_end_nav) or bench_end_nav <= 0.0
+        )
 
         sqrt_p = math.sqrt(v_ppy)
         rf_per_period = v_rf / v_ppy
@@ -281,7 +283,7 @@ def summarize_portfolios_extended(
             if n_obs <= 0:
                 active_sharpe_reason[g_idx] = "NO_PERIODS"
                 continue
-            held_mask = (gdf["n_held"].iloc[:n_obs].fillna(0).to_numpy(dtype=np.int64)) > 0
+            held_mask = (gdf["n_held"].iloc[:n_obs].fillna(0.0).to_numpy(dtype=np.float64)) > 0.0
             n_act = int(held_mask.sum())
             active_periods_col[g_idx] = n_act
             active_ratio_col[g_idx] = float(n_act / n_obs)

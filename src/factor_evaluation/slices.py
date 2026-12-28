@@ -269,6 +269,8 @@ def evaluate_slices(
     adjusted using ``adjust_pvalues(..., method=fdr_method)`` to control multiple-testing
     inflation across slices.
     """
+    if not isinstance(slices, Mapping):
+        raise TypeError(f"Parameter 'slices' must be a mapping, got {type(slices).__name__}.")
     if not slices:
         raise ValueError("Parameter 'slices' must be a non-empty mapping.")
     for a_name, b_name in compare_pairs:

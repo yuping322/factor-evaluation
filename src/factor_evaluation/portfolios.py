@@ -203,7 +203,8 @@ def _compute_target_weights(
         raw_w = np.where(eff_members & np.isfinite(cap_row) & (cap_row > 0.0), cap_row, 0.0)
     elif weighting == "sqrt_cap":
         assert cap_row is not None
-        raw_w = np.where(eff_members & np.isfinite(cap_row) & (cap_row > 0.0), np.sqrt(cap_row), 0.0)
+        valid_cap = eff_members & np.isfinite(cap_row) & (cap_row > 0.0)
+        raw_w = np.where(valid_cap, np.sqrt(np.where(valid_cap, cap_row, 0.0)), 0.0)
     else:
         raise ValueError(f"Unsupported weighting={weighting!r}.")
 
@@ -688,7 +689,10 @@ def factor_portfolios(
             rel_low_act[step] = low_net - b_ret
         rel_sel_act[step] = rel_high_act[step] if v_direction == "high" else rel_low_act[step]
         if not (math.isnan(sel_net_nav) or math.isnan(b_nav)) and b_nav > 0.0:
-            rel_sel_nav[step] = sel_net_nav / b_nav
+            with np.errstate(over="ignore"):
+                ratio = float(sel_net_nav) / float(b_nav)
+            if math.isfinite(ratio):
+                rel_sel_nav[step] = ratio
         if not (math.isnan(high_gross) or math.isnan(low_gross)):
             rel_hml[step] = high_gross - low_gross
 
@@ -898,14 +902,31 @@ def decompose_active_return(
     pool_beta = pool - mkt
     selection = port - pool
 
+    def _safe_compound(arr: np.ndarray) -> float:
+        if arr.size == 0:
+            return 1.0
+        if np.all(arr > -1.0):
+            log_w = float(np.sum(np.log1p(arr)))
+            if log_w > 709.0:
+                return math.inf
+            if log_w < -709.0:
+                return 0.0
+            return math.exp(log_w)
+        with np.errstate(over="ignore"):
+            return float(np.prod(1.0 + arr))
+
+    w_port = _safe_compound(port)
+    w_mkt = _safe_compound(mkt)
+    w_pool = _safe_compound(pool)
+
     return {
         "n_obs": float(n),
         "total_active_ann": float(np.mean(total_act) * v_ppy),
         "pool_beta_ann": float(np.mean(pool_beta) * v_ppy),
         "stock_selection_ann": float(np.mean(selection) * v_ppy),
-        "total_active_cum": float(np.prod(1.0 + port) - np.prod(1.0 + mkt)),
-        "pool_beta_cum": float(np.prod(1.0 + pool) - np.prod(1.0 + mkt)),
-        "stock_selection_cum": float(np.prod(1.0 + port) - np.prod(1.0 + pool)),
+        "total_active_cum": float(w_port - w_mkt),
+        "pool_beta_cum": float(w_pool - w_mkt),
+        "stock_selection_cum": float(w_port - w_pool),
         "selection_hit_rate": float(np.mean(selection > 0.0)),
         "pool_beta_hit_rate": float(np.mean(pool_beta > 0.0)),
     }
@@ -1121,6 +1142,7 @@ def staggered_factor_portfolios(
     """
     rebalance_every = validate_int(rebalance_every, "rebalance_every", min_value=1)
     n_tranches = validate_int(n_tranches, "n_tranches", min_value=1)
+    validate_wide_frame_axes(asset_returns, "asset_returns")
     valid_dates = asset_returns.index
     eff_tranches = min(n_tranches, rebalance_every)
     offsets = sorted({int(round(k * rebalance_every / eff_tranches)) % rebalance_every for k in range(eff_tranches)})
@@ -1180,7 +1202,16 @@ def staggered_factor_portfolios(
     if len(tranche_results) == 1:
         return tranche_results[0]
 
-    base = tranche_results[0]
+    active_tranches = [
+        r for r in tranche_results if r.parameters.first_execution is not None and not r.groups.empty
+    ]
+    if not active_tranches:
+        return tranche_results[0]
+    if len(active_tranches) == 1:
+        return active_tranches[0]
+
+    tranche_results = active_tranches
+    base = min(tranche_results, key=lambda r: r.groups.index.get_level_values("date").min())
     num_group_cols = [c for c in GROUPS_COLUMNS if c != "reason"]
     all_dates = (
         pd.DatetimeIndex(
@@ -1286,14 +1317,16 @@ def staggered_factor_portfolios(
     high_active = high_net - bench_ret
     low_active = low_net - bench_ret
     sel_active = high_active if direction == "high" else low_active
-    sel_rel_nav = pd.Series(
-        np.where(
+    with np.errstate(over="ignore", invalid="ignore"):
+        _raw_rel = np.where(
             np.isfinite(sel_net_nav.to_numpy(dtype=np.float64))
             & np.isfinite(bench_nav_arr)
             & (bench_nav_arr > 0.0),
             sel_net_nav.to_numpy(dtype=np.float64) / np.where(bench_nav_arr > 0.0, bench_nav_arr, np.nan),
             np.nan,
-        ),
+        )
+    sel_rel_nav = pd.Series(
+        np.where(np.isfinite(_raw_rel), _raw_rel, np.nan),
         index=path_dates,
         dtype=np.float64,
     )
@@ -1331,7 +1364,9 @@ def staggered_factor_portfolios(
         rebalances=base.rebalances,
         relative=rel_df,
         issues=(
-            pd.concat([r.issues for r in tranche_results if not r.issues.empty], axis=0)
+            (
+                lambda _iss: _iss.loc[~_iss.index.duplicated(keep="first")].sort_index()
+            )(pd.concat([r.issues for r in tranche_results if not r.issues.empty], axis=0))
             if any(not r.issues.empty for r in tranche_results)
             else base.issues
         ),

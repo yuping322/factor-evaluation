@@ -401,6 +401,10 @@ def descending_score_key(score: float, name: str) -> tuple[int, float, str]:
 
 def validate_naive_timestamp(value: Any, name: str) -> pd.Timestamp:
     """Parse and validate a non-NaT, timezone-naive pandas Timestamp."""
+    if isinstance(value, (bool, int, float, np.bool_, np.integer, np.floating)):
+        raise ValueError(
+            f"Parameter '{name}' must be a timestamp or date string, not {type(value).__name__}: {value!r}."
+        )
     try:
         ts = pd.Timestamp(value)
     except Exception as exc:
@@ -410,3 +414,23 @@ def validate_naive_timestamp(value: Any, name: str) -> pd.Timestamp:
     if ts.tzinfo is not None:
         raise ValueError(f"Parameter '{name}' must be timezone-naive.")
     return ts
+
+
+def parse_datetime_index(index: pd.Index, name: str) -> pd.DatetimeIndex:
+    """Parse and validate a non-NaT, timezone-naive DatetimeIndex from an index."""
+    if isinstance(index, pd.DatetimeIndex):
+        dt_idx = index
+    else:
+        if pd.api.types.is_numeric_dtype(index.dtype) or pd.api.types.is_bool_dtype(index.dtype):
+            raise ValueError(
+                f"Index of '{name}' must be datetime or date-like strings, not numeric/boolean ({index.dtype})."
+            )
+        try:
+            dt_idx = pd.DatetimeIndex(pd.to_datetime(index, errors="raise"))
+        except Exception as exc:
+            raise ValueError(f"Index of '{name}' cannot be parsed as datetimes: {exc}") from exc
+    if dt_idx.isna().any():
+        raise ValueError(f"Index of '{name}' must not contain NaT values.")
+    if dt_idx.tz is not None:
+        raise ValueError(f"Index of '{name}' must be timezone-naive.")
+    return dt_idx

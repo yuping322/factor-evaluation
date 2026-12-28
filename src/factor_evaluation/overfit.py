@@ -107,13 +107,25 @@ class PBOResult:
     passes_red_line: bool
 
 
+def _safe_std_1d(arr: np.ndarray, *, ddof: int = 1) -> float:
+    n = int(arr.size)
+    if n <= ddof:
+        return 0.0
+    xc = arr - float(np.mean(arr))
+    scale = float(np.max(np.abs(xc)))
+    if not math.isfinite(scale) or scale <= 0.0:
+        return 0.0
+    xs = xc / scale
+    return float(math.sqrt(float(np.dot(xs, xs)) / float(n - ddof)) * scale)
+
+
 def _annualized_cagr_sharpe(r: np.ndarray, periods_per_year: int) -> tuple[float, float]:
     fin = r[np.isfinite(r)]
-    n = fin.size
+    n = int(fin.size)
     if n < 2:
         return float("nan"), float("nan")
     mu = float(fin.mean())
-    sd = float(fin.std(ddof=1))
+    sd = _safe_std_1d(fin, ddof=1)
     if sd <= 1e-12 * max(1.0, abs(mu)):
         if mu > 1e-12:
             sharpe = math.inf
@@ -125,7 +137,12 @@ def _annualized_cagr_sharpe(r: np.ndarray, periods_per_year: int) -> tuple[float
         sharpe = (mu / sd) * math.sqrt(float(periods_per_year))
     log_total = float(np.sum(np.log1p(np.clip(fin, -0.999999, None))))
     log_cagr = log_total * (float(periods_per_year) / float(n))
-    cagr = math.inf if log_cagr > 709.0 else math.expm1(log_cagr)
+    if log_cagr > 709.0:
+        cagr = math.inf
+    elif log_cagr < -709.0:
+        cagr = -1.0
+    else:
+        cagr = math.expm1(log_cagr)
     return cagr, sharpe
 
 
@@ -487,11 +504,11 @@ def block_bootstrap_stress(
     for b in range(n_paths):
         starts = rng.integers(0, max_start + 1, size=n_blocks)
         path = np.concatenate([arr[s : s + block_length] for s in starts])[:n]
-        # Prepend initial NAV = 1.0 so day-1 losses are reflected in MDD.
-        eq = np.concatenate(([1.0], np.cumprod(1.0 + np.clip(path, -0.999999, None))))
-        peak = np.maximum.accumulate(eq)
-        safe_peak = np.where(peak > 1e-12, peak, 1.0)
-        mdds[b] = float(np.where(peak > 1e-12, eq / safe_peak - 1.0, -1.0).min())
+        # Prepend initial log-NAV = 0.0 (NAV = 1.0) so day-1 losses are reflected in MDD
+        # without float64 cumprod overflow on extreme positive returns.
+        log_eq = np.concatenate(([0.0], np.cumsum(np.log1p(np.clip(path, -0.999999, None)))))
+        log_peak = np.maximum.accumulate(log_eq)
+        mdds[b] = float(np.expm1(np.min(log_eq - log_peak)))
         cagr_b, sh_b = _annualized_cagr_sharpe(path, periods_per_year)
         cagrs[b] = cagr_b
         sharpes[b] = sh_b
@@ -601,7 +618,7 @@ def deflated_sharpe_ratio(
         raise ValueError("returns must contain at least 10 finite observations")
 
     mu = float(np.mean(arr))
-    sd = float(np.std(arr, ddof=1))
+    sd = _safe_std_1d(arr, ddof=1)
     if sd <= 1e-12 * max(1.0, abs(mu)):
         if mu > 1e-12:
             obs_sh, dsr_prob, passes = math.inf, 1.0, True
@@ -623,7 +640,7 @@ def deflated_sharpe_ratio(
     sr_per_period = mu / sd
     sr_ann = sr_per_period * math.sqrt(periods_per_year)
     # Consistent population moments (ddof=0) guarantee Pearson kurtosis >= 1.0.
-    sd_pop = float(np.std(arr, ddof=0))
+    sd_pop = _safe_std_1d(arr, ddof=0)
     z = (arr - mu) / sd_pop
     skew = float(np.mean(z**3))
     kurt = max(float(np.mean(z**4)), 1.0)
@@ -694,15 +711,19 @@ def probability_of_backtest_overfitting(
     block_len = t_len // n_partitions
     usable = block_len * n_partitions
     mat = clean.iloc[:usable].to_numpy(dtype=np.float64)
+    # Center by global column means and scale by max(|mat_c|) before accumulating block
+    # sufficient statistics to prevent both catastrophic cancellation on constant streams
+    # and float64 squaring overflow/underflow on extreme-magnitude return streams.
     col_mean = mat.mean(axis=0)
-    # Shift by column mean before squaring to prevent catastrophic cancellation
-    # on constant or small-variance return series (variance is shift-invariant).
-    mat_shifted = mat - col_mean[None, :]
-    blocks_3d = mat_shifted.reshape(n_partitions, block_len, m)
-    b_sum = blocks_3d.sum(axis=1)
-    b_sum_sq = np.einsum("sbm,sbm->sm", blocks_3d, blocks_3d)
-    total_sum = b_sum.sum(axis=0)
-    total_sum_sq = b_sum_sq.sum(axis=0)
+    mat_c = mat - col_mean[None, :]
+    col_scale = np.max(np.abs(mat_c), axis=0)
+    safe_scale = np.where(col_scale > 0.0, col_scale, 1.0)
+    mat_s = mat_c / safe_scale[None, :]
+    blocks_3d = mat_s.reshape(n_partitions, block_len, m)
+    b_sum_s = blocks_3d.sum(axis=1)
+    b_sum_sq_s = np.einsum("sbm,sbm->sm", blocks_3d, blocks_3d)
+    total_sum_s = b_sum_s.sum(axis=0)
+    total_sum_sq_s = b_sum_sq_s.sum(axis=0)
 
     half = n_partitions // 2
     n_half = float(half * block_len)
@@ -714,19 +735,19 @@ def probability_of_backtest_overfitting(
 
     for is_idx in itertools.combinations(range(n_partitions), half):
         idx_arr = list(is_idx)
-        is_s1 = b_sum[idx_arr].sum(axis=0)
-        is_s2 = b_sum_sq[idx_arr].sum(axis=0)
-        oos_s1 = total_sum - is_s1
-        oos_s2 = total_sum_sq - is_s2
+        is_s1_s = b_sum_s[idx_arr].sum(axis=0)
+        is_s2_s = b_sum_sq_s[idx_arr].sum(axis=0)
+        oos_s1_s = total_sum_s - is_s1_s
+        oos_s2_s = total_sum_sq_s - is_s2_s
 
-        is_mean_shifted = is_s1 / n_half
-        oos_mean_shifted = oos_s1 / n_half
-        is_mean = col_mean + is_mean_shifted
-        oos_mean = col_mean + oos_mean_shifted
-        is_var = np.maximum(is_s2 - n_half * is_mean_shifted * is_mean_shifted, 0.0) / dof_half
-        oos_var = np.maximum(oos_s2 - n_half * oos_mean_shifted * oos_mean_shifted, 0.0) / dof_half
-        is_sd = np.sqrt(is_var)
-        oos_sd = np.sqrt(oos_var)
+        is_dmean_s = is_s1_s / n_half
+        oos_dmean_s = oos_s1_s / n_half
+        is_mean = col_mean + is_dmean_s * safe_scale
+        oos_mean = col_mean + oos_dmean_s * safe_scale
+        is_var_s = np.maximum(is_s2_s - n_half * is_dmean_s * is_dmean_s, 0.0) / dof_half
+        oos_var_s = np.maximum(oos_s2_s - n_half * oos_dmean_s * oos_dmean_s, 0.0) / dof_half
+        is_sd = np.sqrt(is_var_s) * safe_scale
+        oos_sd = np.sqrt(oos_var_s) * safe_scale
 
         is_sr = _zero_vol_sharpe(is_mean, is_sd, ann)
         oos_sr = _zero_vol_sharpe(oos_mean, oos_sd, ann)

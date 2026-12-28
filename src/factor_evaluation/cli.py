@@ -19,6 +19,7 @@ from typing import Any
 
 import pandas as pd
 
+from factor_evaluation._validate import parse_datetime_index
 from factor_evaluation.admission import (
     ADMITTED_ROUTES as ALLOWED_MANIFEST_ROUTES,
 )
@@ -42,11 +43,11 @@ def _load_wide_frame(path: Path) -> pd.DataFrame:
     if suf in (".parquet", ".pq"):
         df = pd.read_parquet(path)
     elif suf == ".csv":
-        df = pd.read_csv(path, index_col=0, parse_dates=True)
+        df = pd.read_csv(path, index_col=0)
     else:
         raise ValueError(f"Unsupported file format for {path}: expected .parquet/.pq/.csv")
-    if not isinstance(df.index, pd.DatetimeIndex):
-        df.index = pd.to_datetime(df.index)
+    df = df.copy()
+    df.index = parse_datetime_index(df.index, str(path))
     return df.sort_index()
 
 
@@ -77,7 +78,7 @@ def _cmd_verify_manifest(args: argparse.Namespace) -> int:
             parse_constant=_reject_json_const,
             object_pairs_hook=_reject_dup_keys,
         )
-    except Exception as exc:
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
         print(f"ERROR: invalid JSON in {path}: {exc}", file=sys.stderr)
         return 2
 
