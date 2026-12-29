@@ -60,7 +60,9 @@ def test_invalid_eval_window(days):
 
 def test_scoped_requires_nonblank_sample_label():
     raw = manifest()
-    raw["factors"]["f"].update(route="REGIME_SCOPED", valid_regime=" ")
+    raw["factors"]["f"].update(route="REGIME_SCOPED")
+    reject(raw)
+    raw["factors"]["f"]["valid_regime"] = " "
     reject(raw)
 
 

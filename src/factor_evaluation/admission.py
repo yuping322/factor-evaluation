@@ -327,7 +327,7 @@ def validate_factor_manifest(
                     f"factors[{fname!r}] invalid target_regimes={tr!r}; expected list of non-empty strings"
                 )
         if route == "REGIME_SCOPED" or "valid_regime" in entry:
-            vr = entry["valid_regime"]
+            vr = entry.get("valid_regime")
             if not isinstance(vr, str) or not vr.strip():
                 errors.append(
                     f"factors[{fname!r}] invalid valid_regime={vr!r}; expected non-empty string"
