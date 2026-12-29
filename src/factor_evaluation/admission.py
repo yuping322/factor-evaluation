@@ -3522,6 +3522,9 @@ def audit_factor_stream(
     eval_context_sha256 = ""
     if ckpt_file is not None:
         resolved_kwargs = _resolve_effective_audit_kwargs(audit_kwargs)
+        # Gate 6 consumes this matrix even when close and execution prices
+        # are unchanged. Hash it once per evaluation, outside the factor loop.
+        resolved_kwargs["precomputed_asset_returns"] = precomputed_mtm
         eval_context_sha256 = compute_eval_context_sha256(
             profile=profile,
             strict_mode=strict_mode,

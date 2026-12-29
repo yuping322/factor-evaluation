@@ -790,3 +790,25 @@ def test_p1_batch_total_trials_validates_upfront_and_regime_scoped_signed_tstat(
     )
     assert res_neg.admitted is False
     assert res_neg.route == "REJECT"
+
+
+def test_checkpoint_uses_effective_asset_returns(tmp_path: Path) -> None:
+    factor, close, eligible, bench = _make_clean_alpha_panel(seed=101)
+    path = tmp_path / "returns.jsonl"
+
+    def run(returns: pd.DataFrame | None, checkpoint: Path | None):
+        return audit_factor_stream(
+            ["alpha1"], lambda _: factor, close, eligible=eligible,
+            benchmark_returns=bench, directions={"alpha1": 1},
+            checkpoint_path=checkpoint, precomputed_asset_returns=returns,
+            buy_cost_bps=5.0, sell_cost_bps=5.0,
+        ).results["alpha1"]
+
+    assert run(None, path).admitted
+    alternate = close * 0.0
+    fresh = run(alternate, None)
+    resumed = run(alternate, path)
+    assert not fresh.admitted
+    assert resumed.route == fresh.route
+    assert resumed.top_active_excess == fresh.top_active_excess
+    assert run(None, path).admitted
