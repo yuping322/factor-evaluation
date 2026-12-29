@@ -10,6 +10,7 @@ import inspect
 import json
 import math
 import os
+import subprocess
 import tempfile
 import warnings
 from collections.abc import Callable, Iterable, Mapping
@@ -325,7 +326,7 @@ def validate_factor_manifest(
                 errors.append(
                     f"factors[{fname!r}] invalid target_regimes={tr!r}; expected list of non-empty strings"
                 )
-        if "valid_regime" in entry:
+        if route == "REGIME_SCOPED" or "valid_regime" in entry:
             vr = entry["valid_regime"]
             if not isinstance(vr, str) or not vr.strip():
                 errors.append(
@@ -3770,6 +3771,24 @@ def audit_factor_stream(
         deprioritized_names=stream_no_overlap_names | stream_errored_names,
     )
 
+def _evaluation_commit(explicit: str) -> str:
+    """Resolve only this package's checkout, never the caller's repository."""
+    if not isinstance(explicit, str):
+        raise TypeError("factor_evaluation_commit must be a string")
+    if explicit.strip():
+        return explicit.strip()
+    root = Path(__file__).resolve().parents[2]
+    if (root / ".git").exists():
+        try:
+            return subprocess.check_output(
+                ["git", "-C", str(root), "rev-parse", "--verify", "HEAD"],
+                text=True, timeout=5,
+            ).strip()
+        except (OSError, subprocess.SubprocessError):
+            pass
+    raise ValueError("Provide factor_evaluation_commit when exporting outside a Git checkout")
+
+
 def export_admitted_factors_manifest(
     batch: BatchAdmissionResult,
     output_path: str | Path | None = None,
@@ -3891,7 +3910,7 @@ def export_admitted_factors_manifest(
     manifest: dict[str, Any] = {
         "schema_version": "factor_manifest/1.0",
         "factor_compute_commit": str(factor_compute_commit),
-        "factor_evaluation_commit": str(factor_evaluation_commit),
+        "factor_evaluation_commit": _evaluation_commit(factor_evaluation_commit),
         "generated_at": generated_at or datetime.now(UTC).isoformat(),
         "factors": factors_map,
     }

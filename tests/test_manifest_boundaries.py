@@ -49,3 +49,25 @@ def test_valid_conditional_keeps_targets():
     raw["factors"]["f"].update(route="CONDITIONAL_REGIME", target_regimes=["BULL"])
     raw["manifest_sha256"] = compute_manifest_sha256(raw)
     assert not validate_factor_manifest(raw)
+
+
+@pytest.mark.parametrize("days", [0, -1, False, 1.5, "3", None])
+def test_invalid_eval_window(days):
+    raw = manifest()
+    raw["factors"]["f"]["eval_window_days"] = days
+    reject(raw)
+
+
+def test_scoped_requires_nonblank_sample_label():
+    raw = manifest()
+    raw["factors"]["f"].update(route="REGIME_SCOPED", valid_regime=" ")
+    reject(raw)
+
+
+def test_export_commit_never_uses_callers_checkout(monkeypatch, tmp_path):
+    from factor_evaluation import admission
+
+    monkeypatch.setattr(admission, "__file__", str(tmp_path / "src/pkg/admission.py"))
+    assert admission._evaluation_commit(" abcde12 ") == "abcde12"
+    with pytest.raises(ValueError, match="factor_evaluation_commit"):
+        admission._evaluation_commit("")
