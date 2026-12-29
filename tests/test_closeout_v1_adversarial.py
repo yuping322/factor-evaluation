@@ -361,6 +361,8 @@ def test_manifest_sha256_and_cli_roundtrip(tmp_path: Path) -> None:
             "--eligible",
             str(elig_p),
             "--strict",
+            "--factor-compute-commit",
+            "abcde12",
             "--out-manifest",
             str(out_mf),
             "--out-summary",
@@ -643,7 +645,7 @@ def test_export_manifest_fail_closed_and_cli_guards(tmp_path: Path) -> None:
         target_regimes=("RISK_ON",),
         regime_affinity=1,
     )
-    m = export_admitted_factors_manifest(_batch_of(ok_res))
+    m = export_admitted_factors_manifest(_batch_of(ok_res), factor_compute_commit="abcde12")
     assert verify_manifest_dict(m) == []
 
     # Empty target_regimes on CONDITIONAL_REGIME fails closed
@@ -663,7 +665,7 @@ def test_export_manifest_fail_closed_and_cli_guards(tmp_path: Path) -> None:
         regime_affinity=1,
     )
     with pytest.raises(ValueError, match="target_regimes"):
-        export_admitted_factors_manifest(_batch_of(bad_empty_tr))
+        export_admitted_factors_manifest(_batch_of(bad_empty_tr), factor_compute_commit="abcde12")
 
     # Bool effective_direction fails closed
     bad_dir = FactorAdmissionResult(
@@ -680,7 +682,7 @@ def test_export_manifest_fail_closed_and_cli_guards(tmp_path: Path) -> None:
         effective_direction=True,  # type: ignore[arg-type]
     )
     with pytest.raises(ValueError, match="effective_direction"):
-        export_admitted_factors_manifest(_batch_of(bad_dir))
+        export_admitted_factors_manifest(_batch_of(bad_dir), factor_compute_commit="abcde12")
 
     # CLI audit rejects duplicate stems and NaN in eligible panel
     fdir = tmp_path / "factors"

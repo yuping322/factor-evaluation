@@ -102,7 +102,7 @@ def test_batch_preserves_gate67_fields_and_manifest_interop():
     for col in ("stress_top_active_excess", "neutralized_icir", "ic_retention_ratio"):
         assert col in batch.summary.columns
     # Interop with PR #3 export_admitted_factors_manifest
-    manifest = fe.export_admitted_factors_manifest(batch)
+    manifest = fe.export_admitted_factors_manifest(batch, factor_compute_commit="abcde12")
     assert "alpha" in manifest["factors"]
     assert manifest["factors"]["alpha"]["gate6_pass"] is True
     assert json.loads(json.dumps(batch.to_dict()))["main_pool"] == ["alpha"]

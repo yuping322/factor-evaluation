@@ -130,7 +130,7 @@ def test_export_manifest_missing_gate6_is_false_not_vacuously_true() -> None:
         entry_overlay=(),
         rejected=(),
     )
-    mf = export_admitted_factors_manifest(batch, generated_at="2026-12-21T10:00:00+00:00")
+    mf = export_admitted_factors_manifest(batch, factor_compute_commit="abcde12", generated_at="2026-12-21T10:00:00+00:00")
     assert mf["factors"]["f_no_g6"]["gate6_pass"] is False
     assert mf["factors"]["f_empty_gates"]["gate6_pass"] is False
 
@@ -145,4 +145,4 @@ def test_export_manifest_rejects_invalid_direction() -> None:
         rejected=(),
     )
     with pytest.raises(ValueError, match="effective_direction"):
-        export_admitted_factors_manifest(batch, generated_at="2026-12-21T10:00:00+00:00")
+        export_admitted_factors_manifest(batch, factor_compute_commit="abcde12", generated_at="2026-12-21T10:00:00+00:00")

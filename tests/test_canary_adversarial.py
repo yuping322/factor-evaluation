@@ -1036,7 +1036,7 @@ def test_r9_validate_factor_manifest_requires_sha256_and_handles_nan() -> None:
         regime_scoped=(),
         conditional_regime=(),
     )
-    manifest = export_admitted_factors_manifest(batch)
+    manifest = export_admitted_factors_manifest(batch, factor_compute_commit="abcde12")
     assert validate_factor_manifest(manifest) == []
 
     # Deleting manifest_sha256 must fail default validation
@@ -1391,7 +1391,7 @@ def test_r13_manifest_export_entry_overlay_gate6_and_raw_p_parity() -> None:
         conditional_regime=(),
         rejected=(),
     )
-    manifest = export_admitted_factors_manifest(batch, include_metrics=True)
+    manifest = export_admitted_factors_manifest(batch, factor_compute_commit="abcde12", include_metrics=True)
     entry = manifest["factors"]["ovl_fast_alpha"]
     assert entry["gate6_pass"] is True
     assert entry["raw_p"] == pytest.approx(0.002)
@@ -1440,8 +1440,8 @@ def test_r15_manifest_validator_rejects_blank_factor_name_and_valid_regime() -> 
     def _signed(factors: dict) -> dict:
         m = {
             "schema_version": "factor_manifest/1.0",
-            "factor_compute_commit": "abc",
-            "factor_evaluation_commit": "def",
+            "factor_compute_commit": "abc1111",
+            "factor_evaluation_commit": "def1111",
             "generated_at": "2026-12-23T00:00:00+00:00",
             "factors": factors,
         }
@@ -2193,8 +2193,8 @@ def test_r23_04_duplicate_json_keys_rejected_in_manifest_cli_and_checkpoint(
 
     base_manifest = {
         "schema_version": "factor_manifest/1.0",
-        "factor_compute_commit": "abc",
-        "factor_evaluation_commit": "def",
+        "factor_compute_commit": "abc1111",
+        "factor_evaluation_commit": "def1111",
         "generated_at": "2026-12-27T00:00:00Z",
         "factors": {
             "f1": {

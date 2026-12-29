@@ -534,7 +534,7 @@ def test_diff_path10_manifest_export_reload_and_reconciliation(tmp_path: Path) -
         fdr_alpha=0.05,
     )
     out_path = tmp_path / "manifest.json"
-    manifest = export_admitted_factors_manifest(batch, out_path, include_metrics=True)
+    manifest = export_admitted_factors_manifest(batch, out_path, factor_compute_commit="abcde12", include_metrics=True)
     reloaded = json.loads(out_path.read_text(encoding="utf-8"))
 
     assert validate_factor_manifest(reloaded) == []

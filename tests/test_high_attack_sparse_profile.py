@@ -125,7 +125,7 @@ def test_high_attack_sparse_batch_and_manifest_export() -> None:
         profile="high_attack_sparse",
     )
     assert "ha_sparse_champ" in batch.main_pool
-    manifest = export_admitted_factors_manifest(batch, include_metrics=True)
+    manifest = export_admitted_factors_manifest(batch, factor_compute_commit="abcde12", include_metrics=True)
     assert validate_factor_manifest(manifest) == []
     entry = manifest["factors"]["ha_sparse_champ"]
     assert entry["route"] == "MAIN_POOL"
@@ -245,7 +245,7 @@ def test_high_attack_sparse_stream_parity_fdr_waiver_and_checkpoint_resume(
     )
     assert "ha_sparse_champ" in stream_resumed.main_pool
     assert stream_resumed.results["ha_sparse_champ"].profile == "high_attack_sparse"
-    manifest = export_admitted_factors_manifest(stream_resumed, include_metrics=True)
+    manifest = export_admitted_factors_manifest(stream_resumed, factor_compute_commit="abcde12", include_metrics=True)
     assert validate_factor_manifest(manifest) == []
     assert manifest["factors"]["ha_sparse_champ"]["profile"] == "high_attack_sparse"
 
