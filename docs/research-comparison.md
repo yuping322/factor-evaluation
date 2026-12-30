@@ -117,3 +117,9 @@ print(review["results"]["child"]["route"], review["manifest"])
 入口固定正方向和 `standard`，调用原生批量准入，执行 PIT、已有库相关性检查、行业中性化、流动性及两倍交易成本压力检查，再执行 BY 5% 校正和批内去重。查看每项的 `gates`、`failed`、`fdr_q`、`admitted` 和 `route`。仅过滤或仅入场的用途不得升级为主排序。原生准入有自己的成交与缺失处理规则，买卖共用一个交易掩码，不能替代逐笔策略回放。
 
 **这些入口均不签发清单。** `manifest.issued` 固定为假。即使通过准入，仍需独立核实计算来源、评估版本和实际用途，再按正式清单流程处理。累计试验分母不能消除反复查看留出样本造成的偏差。
+
+### 独立复算后的正式评估
+
+独立审核方核实 frozen-panels/v1 输入目录、计算版本、截断重算、时点可见性与存量库后，单独固定 request.json 和 verified-inputs/v1 证明的文件摘要。运行 `python -m factor_evaluation.frozen DIR --pin REQUEST_SHA --proof PROOF --proof-pin PROOF_SHA --output NEW_DIR`。证明包含 schema、request_sha256 和三个为真的字段 known_at_verified、point_in_time_universe、library_verified。摘要通过受信渠道传递，不能由投稿人代为背书。需要 Parquet 引擎。
+
+命令独立读取数值面板，不执行外部源码。采用 standard、BY 5%、累计尝试数、T+1 和 10 日主周期。保留半衰期估计，清单的 best_horizon 表示本次实际验证的持有期。所有判决写入 audit.json，只有原生准入通过才产生 admitted_factors_manifest.json。研究 review_candidates 仍不签发。

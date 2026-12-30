@@ -16,10 +16,10 @@ from factor_evaluation._validate import (
     validate_numeric_frame,
     validate_wide_frame_axes,
 )
-from factor_evaluation.admission import audit_factor_batch
+from factor_evaluation.admission import BatchAdmissionResult, audit_factor_batch
 
 
-def review_candidates(
+def audit_candidates(
     factors: Mapping[str, pd.DataFrame],
     close: pd.DataFrame,
     *,
@@ -35,7 +35,7 @@ def review_candidates(
     profile: str = "standard",
     primary_horizon: int = 10,
     entry_shift: int = 1,
-) -> dict[str, Any]:
+) -> tuple[BatchAdmissionResult, dict[str, str]]:
     """Review already oriented panels on a shared price calendar.
 
     Supply independently recomputed prefixes ending on cutoff and the cumulative
@@ -121,6 +121,43 @@ def review_candidates(
         fdr_method="BY",
         fdr_alpha=0.05,
         isolate_candidate_errors=True,
+    )
+    return batch, pit_errors
+
+
+def review_candidates(
+    factors: Mapping[str, pd.DataFrame],
+    close: pd.DataFrame,
+    *,
+    eligible: pd.DataFrame,
+    execution_price: pd.DataFrame,
+    tradable: pd.DataFrame,
+    industry: pd.DataFrame,
+    liquidity: pd.DataFrame,
+    existing_library: Mapping[str, pd.DataFrame],
+    truncated_factors: Mapping[str, pd.DataFrame],
+    cutoff: pd.Timestamp,
+    total_trials: int,
+    profile: str = "standard",
+    primary_horizon: int = 10,
+    entry_shift: int = 1,
+) -> dict[str, Any]:
+    """Return research evidence only, never a release."""
+    batch, pit_errors = audit_candidates(
+        factors,
+        close,
+        eligible=eligible,
+        execution_price=execution_price,
+        tradable=tradable,
+        industry=industry,
+        liquidity=liquidity,
+        existing_library=existing_library,
+        truncated_factors=truncated_factors,
+        cutoff=cutoff,
+        total_trials=total_trials,
+        profile=profile,
+        primary_horizon=primary_horizon,
+        entry_shift=entry_shift,
     )
     report = batch.to_dict()
     q_values = batch.summary.set_index("factor_name")["fdr_q"]

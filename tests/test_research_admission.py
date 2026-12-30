@@ -159,3 +159,70 @@ def test_invalid_protocol_rejected_before_evaluation():
     ]:
         with pytest.raises((ValueError, TypeError)):
             review_candidates(**(case | changes))
+
+
+def test_frozen_roundtrip_and_tamper(tmp_path):
+    from hashlib import sha256
+
+    from factor_evaluation.admission import compute_manifest_sha256, validate_factor_manifest
+    from factor_evaluation.frozen import audit, verify_inputs
+
+    lib = {
+        "schema_version": "factor_manifest/1.0",
+        "factor_compute_commit": "a" * 40,
+        "factor_evaluation_commit": "b" * 40,
+        "generated_at": "2025-01-01T00:00:00Z",
+        "factors": {
+            "base": {"route": "MAIN_POOL", "direction": 1, "gate6_pass": True, "best_horizon": 10}
+        },
+    }
+    lib["manifest_sha256"] = compute_manifest_sha256(lib)
+    case = _case()
+    fid = "rsi_" + sha256(b"rank(flow)").hexdigest()
+    files = {}
+
+    def put(name, frame):
+        raw = frame.to_parquet()
+        files[name] = sha256(raw).hexdigest()
+        (tmp_path / (files[name] + ".parquet")).write_bytes(raw)
+
+    for key in ("close", "tradable", "eligible", "industry", "execution_price", "liquidity"):
+        put(key, case[key])
+    put("factor/" + fid, case["factors"]["alpha"])
+    put("prefix/" + fid, case["truncated_factors"]["alpha"])
+    put("existing/base", case["existing_library"]["reference"])
+    request = {
+        "files": files,
+        "schema": "frozen-panels/v1",
+        "basis": "declared_known_at",
+        "library": lib,
+        "total_trials": 1,
+        "source_commit": "e" * 40,
+        "panel_digest": "b" * 64,
+        "snapshot_id": "s1",
+        "round": "r1",
+        "evaluation_digest": "d" * 64,
+        "factor_compute_commit": "a" * 40,
+        "through": str(case["close"].index[-1].date()),
+        "cutoff": str(case["cutoff"].date()),
+        "implementations": {fid: {"expression": "rank(flow)", "source_sha256": "c" * 64}},
+    }
+
+    def run():
+        raw = json.dumps(request).encode()
+        (tmp_path / "request.json").write_bytes(raw)
+        return audit(tmp_path, sha256(raw).hexdigest(), fe_commit="b" * 40)[1]
+
+    manifest = run()
+    assert not validate_factor_manifest(manifest)
+    assert manifest["factors"][fid]["best_horizon"] == 10
+    assert manifest["evaluation"]["total_trials"] == 1
+    request["total_trials"] = 10000
+    assert not run()["factors"]
+    (tmp_path / (files["close"] + ".parquet")).write_bytes(b"bad")
+    with pytest.raises(ValueError, match="untrusted"):
+        run()
+    proof = tmp_path / "proof"
+    proof.write_bytes(b"{}")
+    with pytest.raises(ValueError, match="independent"):
+        verify_inputs(proof, sha256(b"{}").hexdigest(), "a" * 64)
