@@ -217,6 +217,10 @@ def test_frozen_roundtrip_and_tamper(tmp_path):
     assert not validate_factor_manifest(manifest)
     assert manifest["factors"][fid]["best_horizon"] == 10
     assert manifest["evaluation"]["total_trials"] == 1
+    reference = case["existing_library"]["reference"]
+    put("existing/base", reference.where(reference.index.to_series() < reference.index[10], axis=0))
+    assert not run()["factors"]
+    put("existing/base", reference)
     request["total_trials"] = 10000
     assert not run()["factors"]
     (tmp_path / (files["close"] + ".parquet")).write_bytes(b"bad")

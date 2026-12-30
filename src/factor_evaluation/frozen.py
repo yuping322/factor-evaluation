@@ -66,7 +66,12 @@ def audit(folder, pin, *, fe_commit):
     eligible = read("eligible")
     existing = {}
     for name, entry in lib["factors"].items():
-        if not entry["gate6_pass"] or entry["route"] != "MAIN_POOL":
+        if (
+            not entry["gate6_pass"]
+            or entry["route"] != "MAIN_POOL"
+            or entry.get("target_regimes")
+            or entry.get("valid_regime")
+        ):
             raise ValueError("expected admitted main pool library")
         panel = read("existing/" + name)
         if not panel.where(eligible).notna().any().any():
@@ -95,6 +100,7 @@ def audit(folder, pin, *, fe_commit):
         total_trials=req["total_trials"],
         primary_horizon=10,
         entry_shift=1,
+        min_overlap_dates=40,
     )
     if errors:
         raise ValueError(f"invalid independent prefixes: {errors}")

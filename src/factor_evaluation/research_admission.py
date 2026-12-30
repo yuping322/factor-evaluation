@@ -35,6 +35,7 @@ def audit_candidates(
     profile: str = "standard",
     primary_horizon: int = 10,
     entry_shift: int = 1,
+    min_overlap_dates: int = 1,
 ) -> tuple[BatchAdmissionResult, dict[str, str]]:
     """Review already oriented panels on a shared price calendar.
 
@@ -107,7 +108,7 @@ def audit_candidates(
         industry=industry,
         liquidity=liquidity,
         existing_library=existing_library,
-        min_overlap_dates=1,
+        min_overlap_dates=validate_int(min_overlap_dates, "min_overlap_dates", min_value=1),
         direction=1,
         primary_horizon=primary_horizon,
         entry_shift=entry_shift,
