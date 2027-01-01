@@ -92,6 +92,7 @@ def audit(folder, pin, *, fe_commit):
         eligible=eligible,
         execution_price=read("execution_price"),
         tradable=read("tradable"),
+        sell_tradable=read("can_sell") if "can_sell" in req["files"] else None,
         industry=read("industry"),
         liquidity=read("liquidity"),
         existing_library=existing,

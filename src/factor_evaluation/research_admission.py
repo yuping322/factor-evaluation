@@ -26,6 +26,7 @@ def audit_candidates(
     eligible: pd.DataFrame,
     execution_price: pd.DataFrame,
     tradable: pd.DataFrame,
+    sell_tradable: pd.DataFrame | None = None,
     industry: pd.DataFrame,
     liquidity: pd.DataFrame,
     existing_library: Mapping[str, pd.DataFrame],
@@ -73,6 +74,9 @@ def audit_candidates(
         validate_aligned_axes(close, frame, "close", name)
     validate_eligible_frame(eligible)
     validate_eligible_frame(tradable, "tradable")
+    if sell_tradable is not None:
+        validate_aligned_axes(close, sell_tradable, "close", "sell_tradable")
+        validate_eligible_frame(sell_tradable, "sell_tradable")
 
     # A full panel passed as its own truncation or two all-missing prefixes
     # could otherwise satisfy a pure comparison of values through cutoff.
@@ -105,6 +109,7 @@ def audit_candidates(
         eligible=eligible,
         execution_price=execution_price,
         tradable=tradable,
+        sell_tradable=sell_tradable,
         industry=industry,
         liquidity=liquidity,
         existing_library=existing_library,
@@ -133,6 +138,7 @@ def review_candidates(
     eligible: pd.DataFrame,
     execution_price: pd.DataFrame,
     tradable: pd.DataFrame,
+    sell_tradable: pd.DataFrame | None = None,
     industry: pd.DataFrame,
     liquidity: pd.DataFrame,
     existing_library: Mapping[str, pd.DataFrame],
@@ -150,6 +156,7 @@ def review_candidates(
         eligible=eligible,
         execution_price=execution_price,
         tradable=tradable,
+        sell_tradable=sell_tradable,
         industry=industry,
         liquidity=liquidity,
         existing_library=existing_library,

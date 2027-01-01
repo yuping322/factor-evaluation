@@ -11,6 +11,7 @@ import pandas as pd
 
 from ._validate import (
     validate_aligned_axes,
+    validate_eligible_frame,
     validate_float,
     validate_int,
     validate_numeric_frame,
@@ -83,7 +84,14 @@ def require_fe():
     return fe
 
 
-def matured_labels(prices: pd.DataFrame, *, horizon: int, entry_shift: int) -> pd.DataFrame:
+def matured_labels(
+    prices: pd.DataFrame,
+    *,
+    horizon: int,
+    entry_shift: int,
+    can_buy: pd.DataFrame | None = None,
+    can_sell: pd.DataFrame | None = None,
+) -> pd.DataFrame:
     """Strict observed endpoints only. Retain internal missing returns and purge the tail."""
     validate_wide_frame_axes(prices, "prices")
     x = validate_numeric_frame(prices, "prices")
@@ -92,7 +100,13 @@ def matured_labels(prices: pd.DataFrame, *, horizon: int, entry_shift: int) -> p
     if np.any(x <= 0):
         raise ValueError("prices must be positive where observed")
     stop = horizon + entry_shift
-    return (prices.shift(-stop) / prices.shift(-entry_shift) - 1).iloc[:-stop]
+    for name, mask in (("can_buy", can_buy), ("can_sell", can_sell)):
+        if mask is not None:
+            validate_aligned_axes(prices, mask, "prices", name)
+            validate_eligible_frame(mask, name)
+    entry = prices if can_buy is None else prices.where(can_buy.astype(bool))
+    exit_price = prices if can_sell is None else prices.where(can_sell.astype(bool))
+    return (exit_price.shift(-stop) / entry.shift(-entry_shift) - 1).iloc[:-stop]
 
 
 def signal_summary(
@@ -148,12 +162,20 @@ def summarize_factor(
     execution_price: pd.DataFrame,
     eligible: pd.DataFrame,
     *,
+    can_buy: pd.DataFrame | None = None,
+    can_sell: pd.DataFrame | None = None,
     policy: ComparisonPolicy = DEFAULT,
 ) -> dict:
     """Describe a baseline on already observed trading dates."""
     validate_aligned_axes(factor, execution_price, "factor", "execution_price")
     stats = signal_summary(factor, eligible, policy=policy)
-    labels = matured_labels(execution_price, horizon=policy.horizon, entry_shift=policy.entry_shift)
+    labels = matured_labels(
+        execution_price,
+        horizon=policy.horizon,
+        entry_shift=policy.entry_shift,
+        can_buy=can_buy,
+        can_sell=can_sell,
+    )
     report = single(factor.loc[labels.index], labels, eligible.loc[labels.index], policy=policy)
     return {**stats, "rank_ic": report["ic_mean"], "ic_dates": report["n_ic"], "fe": report}
 
@@ -319,6 +341,8 @@ def compare_factor_versions(
     candidate_score: pd.DataFrame,
     execution_price: pd.DataFrame,
     eligible: pd.DataFrame,
+    can_buy: pd.DataFrame | None = None,
+    can_sell: pd.DataFrame | None = None,
     policy: ComparisonPolicy = DEFAULT,
 ) -> dict:
     """Compare fully specified scores without constructing a portfolio or choosing weights.
@@ -332,7 +356,13 @@ def compare_factor_versions(
     for frame in (*factors.values(), *scores.values(), execution_price):
         validate_aligned_axes(eligible, frame, "eligible", "panel")
         validate_numeric_frame(frame, "panel")
-    labels = matured_labels(execution_price, horizon=policy.horizon, entry_shift=policy.entry_shift)
+    labels = matured_labels(
+        execution_price,
+        horizon=policy.horizon,
+        entry_shift=policy.entry_shift,
+        can_buy=can_buy,
+        can_sell=can_sell,
+    )
     if labels.empty:
         raise ValueError("no matured labels in the supplied window")
     idx = labels.index

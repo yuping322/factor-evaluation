@@ -90,6 +90,8 @@ def diagnose_candidate(
     min_dates: int = 40,
     min_observations: int = 10,
     groups: int = 5,
+    can_buy: pd.DataFrame | None = None,
+    can_sell: pd.DataFrame | None = None,
     slices: dict[str, pd.DataFrame] | None = None,
 ) -> dict:
     """Describe an already oriented signal using only dates in the supplied window.
@@ -124,7 +126,9 @@ def diagnose_candidate(
     }
     horizons = {}
     for h in sorted({5, 10, 20, horizon}):
-        labels = matured_labels(execution_price, horizon=h, entry_shift=entry_shift)
+        labels = matured_labels(
+            execution_price, horizon=h, entry_shift=entry_shift, can_buy=can_buy, can_sell=can_sell
+        )
         idx = labels.index
         summary = {"n_ic": 0, "ic_mean": None, "ic_reason": "NO_MATURE_LABELS"}
         if len(idx):

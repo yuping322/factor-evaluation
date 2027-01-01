@@ -1103,6 +1103,7 @@ def _evaluate_long_only_gate(
     execution_price: pd.DataFrame | None = None,
     benchmark_returns: pd.Series | None = None,
     tradable: pd.DataFrame | None = None,
+    sell_tradable: pd.DataFrame | None = None,
     n_tranches: int = 1,
     precomputed_asset_returns: pd.DataFrame | None = None,
 ) -> tuple[float, float, float, float, float, tuple[float, ...]]:
@@ -1152,6 +1153,12 @@ def _evaluate_long_only_gate(
     if tradable is not None:
         tr_arr = validate_and_reindex_eligible(tradable, valid_dates, close.columns, "tradable")
         blocked_df = pd.DataFrame(~tr_arr, index=valid_dates, columns=close.columns)
+    sell_blocked = blocked_df
+    if sell_tradable is not None:
+        can_exit = validate_and_reindex_eligible(
+            sell_tradable, valid_dates, close.columns, "sell_tradable"
+        )
+        sell_blocked = pd.DataFrame(~can_exit, index=valid_dates, columns=close.columns)
 
     decision_dates = pd.DatetimeIndex(valid_dates[::rebalance_every])
     if len(decision_dates) < 2:
@@ -1173,7 +1180,7 @@ def _evaluate_long_only_gate(
             buy_cost_bps=buy_cost_bps,
             sell_cost_bps=sell_cost_bps,
             buy_blocked=blocked_df,
-            sell_blocked=blocked_df,
+            sell_blocked=sell_blocked,
         )
     else:
         pf = factor_portfolios(
@@ -1189,7 +1196,7 @@ def _evaluate_long_only_gate(
             buy_cost_bps=buy_cost_bps,
             sell_cost_bps=sell_cost_bps,
             buy_blocked=blocked_df,
-            sell_blocked=blocked_df,
+            sell_blocked=sell_blocked,
         )
     summary = summarize_portfolios(
         pf,
@@ -1399,6 +1406,7 @@ def audit_factor_admission(
     min_gate_short_avoidance: float = 0.03,
     execution_price: pd.DataFrame | None = None,
     tradable: pd.DataFrame | None = None,
+    sell_tradable: pd.DataFrame | None = None,
     benchmark_returns: pd.Series | None = None,
     n_tranches: int = 1,
     stress_cost_multiplier: float | None = None,
@@ -1641,7 +1649,14 @@ def audit_factor_admission(
     close_pos_full = px_for_ret.where(px_for_ret > 0.0)
     c_entry_full = close_pos_full.shift(-entry_shift) if entry_shift > 0 else close_pos_full
     # Only fill internal suspensions (not persistent zeros) when computing exit prices.
-    c_exit_full = close_pos_full.ffill()
+    if sell_tradable is None:
+        c_exit_full = close_pos_full.ffill()
+    else:
+        # A valuation mark during a halt cannot be used for a realized exit.
+        sell_mask = validate_and_reindex_eligible(
+            sell_tradable, px_for_ret.index, px_for_ret.columns, "sell_tradable"
+        )
+        c_exit_full = close_pos_full.where(sell_mask)
     last_pos_mask = close_pos_full.notna().iloc[::-1].cummax().iloc[::-1]
     c_exit_full = c_exit_full.where(last_pos_mask)
     # Preserve permanent <= 0.0 terminal delistings as 0.0 exit price (-100% return) instead of NaN.
@@ -2026,6 +2041,7 @@ def audit_factor_admission(
             execution_price=exec_al,
             benchmark_returns=benchmark_returns,
             tradable=trad_al,
+            sell_tradable=sell_tradable,
             n_tranches=n_tranches,
             precomputed_asset_returns=mtm_full,
         )
@@ -2053,6 +2069,7 @@ def audit_factor_admission(
                 execution_price=exec_al,
                 benchmark_returns=benchmark_returns,
                 tradable=trad_al,
+                sell_tradable=sell_tradable,
                 n_tranches=n_tranches,
                 precomputed_asset_returns=mtm_full,
             )
@@ -2139,6 +2156,7 @@ def audit_factor_admission(
                     execution_price=exec_al,
                     benchmark_returns=benchmark_returns,
                     tradable=trad_al,
+                    sell_tradable=sell_tradable,
                     n_tranches=n_tranches,
                     precomputed_asset_returns=mtm_full,
                 )
@@ -2442,6 +2460,7 @@ def audit_factor_admission(
             execution_price=exec_al,
             benchmark_returns=benchmark_returns,
             tradable=trad_al,
+            sell_tradable=sell_tradable,
             n_tranches=n_tranches,
             precomputed_asset_returns=mtm_full,
         )
@@ -2461,6 +2480,7 @@ def audit_factor_admission(
                 execution_price=exec_al,
                 benchmark_returns=benchmark_returns,
                 tradable=trad_al,
+                sell_tradable=sell_tradable,
                 n_tranches=n_tranches,
                 precomputed_asset_returns=mtm_full,
             )
@@ -2494,6 +2514,7 @@ def audit_factor_admission(
                     execution_price=exec_al,
                     benchmark_returns=benchmark_returns,
                     tradable=trad_al,
+                    sell_tradable=sell_tradable,
                     n_tranches=n_tranches,
                     precomputed_asset_returns=mtm_full,
                 )
